@@ -642,12 +642,6 @@ nanovec_status_t nanovec_ivf_centroids_overlay(
 
 #define NANOVEC_IVF_MAP_MIN_SLOTS 64U
 
-enum {
-    NANOVEC_IVF_SLOT_EMPTY     = 0,
-    NANOVEC_IVF_SLOT_OCCUPIED  = 1,
-    NANOVEC_IVF_SLOT_TOMBSTONE = 2
-};
-
 static inline uint64_t nanovec_ivf_hash_u64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -1401,6 +1395,27 @@ nanovec_status_t nanovec_ivf_index_remove(
     index->live_count--;
     index->id_map_tombstones++;
     return NANOVEC_SUCCESS;
+}
+
+nanovec_status_t nanovec_ivf_index_update(
+    nanovec_ivf_index_t *index,
+    nanovec_vid_t        vid,
+    const float         *new_vec
+) {
+    if (NANOVEC_UNLIKELY(
+            index == NULL || !index->initialized || !index->coarse.trained || new_vec == NULL ||
+            (index->quant == NANOVEC_QUANT_SQ8 && !index->sq8.trained)
+        )) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid ivf_index_update args"
+        );
+    }
+    nanovec_status_t st = nanovec_ivf_index_remove(index, vid);
+    if (st != NANOVEC_SUCCESS) {
+        return st;
+    }
+    return nanovec_ivf_index_add(index, vid, new_vec);
 }
 
 bool nanovec_ivf_index_contains(

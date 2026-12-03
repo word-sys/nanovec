@@ -543,6 +543,27 @@ nanovec_status_t nanovec_ivf_pq_remove(
     return NANOVEC_SUCCESS;
 }
 
+nanovec_status_t nanovec_ivf_pq_update(
+    nanovec_ivf_pq_t *index,
+    nanovec_vid_t     vid,
+    const float      *new_vec
+) {
+    if (NANOVEC_UNLIKELY(
+            index == NULL || !index->initialized || !index->coarse.trained ||
+            !index->pq.trained || new_vec == NULL
+        )) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid ivf_pq_update args"
+        );
+    }
+    nanovec_status_t st = nanovec_ivf_pq_remove(index, vid);
+    if (st != NANOVEC_SUCCESS) {
+        return st;
+    }
+    return nanovec_ivf_pq_add(index, vid, new_vec);
+}
+
 bool nanovec_ivf_pq_contains(
     const nanovec_ivf_pq_t *index,
     nanovec_vid_t           vid

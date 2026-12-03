@@ -68,6 +68,12 @@ nanovec_status_t nanovec_ivf_pq_remove(
     nanovec_vid_t     vid
 );
 
+nanovec_status_t nanovec_ivf_pq_update(
+    nanovec_ivf_pq_t *index,
+    nanovec_vid_t     vid,
+    const float      *new_vec
+);
+
 bool nanovec_ivf_pq_contains(
     const nanovec_ivf_pq_t *index,
     nanovec_vid_t           vid

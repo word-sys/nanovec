@@ -3,6 +3,7 @@
 
 #include "core/alloc.h"
 #include "index/flat.h"
+#include "index/gc.h"
 #include "index/heap.h"
 #include "index/ivf.h"
 #include "index/ivf_pq.h"
@@ -1750,6 +1751,210 @@ static void test_ivf_pq_cosine_dot_and_edge_cases(void) {
     free(vids);
 }
 
+static void test_gc_ivf_flat_and_sq8_compaction(void) {
+    const uint16_t dim   = 32U;
+    const uint32_t nlist = 16U;
+    const size_t   N     = 1024U;
+
+    float    *vecs = (float *)malloc(N * (size_t)dim * sizeof(float));
+    uint64_t *vids = (uint64_t *)malloc(N * sizeof(uint64_t));
+    float     query[32];
+    CHECK(vecs != NULL && vids != NULL);
+
+    uint64_t rng = 0x54544743434F4D50ULL;
+    for (size_t i = 0U; i < N; ++i) {
+        vids[i] = 20000ULL + (uint64_t)i * 3ULL;
+        uint32_t c = (uint32_t)(i % nlist);
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t noise = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+            vecs[i * dim + d] = (float)noise * 0.004f + ((d == c) ? 5.0f : 0.0f);
+        }
+    }
+    for (uint16_t d = 0U; d < dim; ++d) {
+        int32_t noise = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+        query[d] = (float)noise * 0.004f;
+    }
+
+    for (int mode = 0; mode < 2; ++mode) {
+        nanovec_ivf_index_t idx;
+        if (mode == 0) {
+            CHECK(nanovec_ivf_index_init(&idx, dim, NANOVEC_METRIC_L2, nlist) == NANOVEC_SUCCESS);
+        } else {
+            CHECK(nanovec_ivf_index_init_sq8(&idx, dim, NANOVEC_METRIC_L2, nlist, true) ==
+                  NANOVEC_SUCCESS);
+        }
+        CHECK(nanovec_ivf_index_train(&idx, vecs, N, NULL, NULL) == NANOVEC_SUCCESS);
+        CHECK(nanovec_ivf_index_add_batch(&idx, vids, vecs, N) == NANOVEC_SUCCESS);
+        CHECK(nanovec_gc_ivf_fragmentation(&idx) == 0.0f);
+
+        /* Delete 75% of vectors and update 50 live vectors (creates tombstones in old lists). */
+        for (size_t i = 0U; i < N; ++i) {
+            if ((i % 4U) != 0U) {
+                CHECK(nanovec_ivf_index_remove(&idx, vids[i]) == NANOVEC_SUCCESS);
+            }
+        }
+        for (size_t i = 0U; i < 200U; i += 4U) {
+            /* Update live vector vids[i] with a vector from a different cluster. */
+            CHECK(nanovec_ivf_index_update(&idx, vids[i], vecs + ((i + 7U) % N) * dim) ==
+                  NANOVEC_SUCCESS);
+        }
+        CHECK(idx.live_count == 256U);
+        CHECK(idx.total_count == N + 50U);
+        CHECK(nanovec_gc_ivf_fragmentation(&idx) > 0.70f);
+
+        /* Capture exact search results BEFORE compaction. */
+        nanovec_result_t before[15], after[15];
+        size_t           bn = 0U, an = 0U;
+        CHECK(nanovec_ivf_index_search(&idx, query, 15U, nlist, before, &bn, NULL) ==
+              NANOVEC_SUCCESS);
+        CHECK(bn == 15U);
+
+        /* Run full GC compaction with shrink_to_fit. */
+        nanovec_gc_policy_t pol = nanovec_gc_policy_full();
+        nanovec_gc_stats_t  st;
+        CHECK(nanovec_gc_compact_ivf(&idx, &pol, &st) == NANOVEC_SUCCESS);
+        CHECK(st.lists_inspected == nlist);
+        CHECK(st.lists_compacted > 0U);
+        CHECK(st.slots_reclaimed == (N + 50U) - 256U);
+        CHECK(st.bytes_reclaimed > 0U);
+        CHECK(idx.total_count == 256U && idx.live_count == 256U);
+        CHECK(idx.id_map_tombstones == 0U);
+        CHECK(nanovec_gc_ivf_fragmentation(&idx) == 0.0f);
+
+        /* Verify EVERY live VID resolves accurately after slot remapping. */
+        float fetched[32];
+        for (size_t i = 0U; i < N; ++i) {
+            if ((i % 4U) == 0U) {
+                CHECK(nanovec_ivf_index_contains(&idx, vids[i]));
+                uint32_t cid = UINT32_MAX;
+                CHECK(nanovec_ivf_index_get(&idx, vids[i], fetched, &cid) == NANOVEC_SUCCESS);
+                CHECK(cid < nlist);
+                if (mode == 0) {
+                    const float *exp = (i < 200U)
+                        ? (vecs + ((i + 7U) % N) * dim)
+                        : (vecs + i * dim);
+                    CHECK(memcmp(fetched, exp, (size_t)dim * sizeof(float)) == 0);
+                }
+            } else {
+                CHECK(!nanovec_ivf_index_contains(&idx, vids[i]));
+            }
+        }
+
+        /* Verify search results AFTER compaction are bit-for-bit identical to BEFORE. */
+        CHECK(nanovec_ivf_index_search(&idx, query, 15U, nlist, after, &an, NULL) ==
+              NANOVEC_SUCCESS);
+        CHECK(an == bn);
+        for (size_t r = 0U; r < bn; ++r) {
+            CHECK(after[r].id == before[r].id && after[r].distance == before[r].distance);
+        }
+
+        /* Delete ALL remaining live vectors and compact -> all posting lists freed to 0 capacity. */
+        for (size_t i = 0U; i < N; i += 4U) {
+            CHECK(nanovec_ivf_index_remove(&idx, vids[i]) == NANOVEC_SUCCESS);
+        }
+        CHECK(nanovec_gc_compact_ivf(&idx, &pol, &st) == NANOVEC_SUCCESS);
+        CHECK(idx.live_count == 0U && idx.total_count == 0U);
+        CHECK(st.slots_reclaimed == 256U && st.bytes_reclaimed > 0U);
+        for (uint32_t c = 0U; c < nlist; ++c) {
+            const nanovec_posting_list_t *pl = nanovec_ivf_index_list(&idx, c);
+            CHECK(pl->count == 0U && pl->capacity == 0U && pl->vids == NULL && pl->vectors == NULL);
+        }
+
+        /* Post-full-drain re-insertion works cleanly. */
+        CHECK(nanovec_ivf_index_add(&idx, vids[0], vecs) == NANOVEC_SUCCESS);
+        CHECK(idx.live_count == 1U && nanovec_ivf_index_contains(&idx, vids[0]));
+        nanovec_ivf_index_destroy(&idx);
+    }
+
+    free(vecs);
+    free(vids);
+}
+
+static void test_gc_ivf_pq_compaction_and_updates(void) {
+    const uint16_t dim   = 64U;
+    const uint16_t m     = 16U;
+    const uint32_t nlist = 16U;
+    const size_t   N     = 512U;
+
+    float    *vecs = (float *)malloc(N * (size_t)dim * sizeof(float));
+    uint64_t *vids = (uint64_t *)malloc(N * sizeof(uint64_t));
+    float     query[64];
+    CHECK(vecs != NULL && vids != NULL);
+
+    uint64_t rng = 0x5450514743ULL;
+    for (size_t i = 0U; i < N; ++i) {
+        vids[i] = 40000ULL + (uint64_t)i;
+        uint32_t c = (uint32_t)(i % nlist);
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t noise = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+            vecs[i * dim + d] = (float)noise * 0.002f + ((d == c) ? 4.0f : 0.0f);
+        }
+    }
+    memcpy(query, vecs + 3U * dim, sizeof(query));
+
+    nanovec_ivf_pq_t idx;
+    CHECK(nanovec_ivf_pq_init(&idx, dim, NANOVEC_METRIC_L2, nlist, m, true) == NANOVEC_SUCCESS);
+    nanovec_ivf_pq_train_params_t tp;
+    memset(&tp, 0, sizeof(tp));
+    tp.coarse.max_iters = 15U;
+    tp.pq_iters         = 10U;
+    CHECK(nanovec_ivf_pq_train(&idx, vecs, N, &tp, NULL) == NANOVEC_SUCCESS);
+    CHECK(nanovec_ivf_pq_add_batch(&idx, vids, vecs, N) == NANOVEC_SUCCESS);
+
+    /* Remove ~75% of vectors and update 32 live vectors. */
+    for (size_t i = 0U; i < N; ++i) {
+        if ((i % 4U) != 0U) {
+            CHECK(nanovec_ivf_pq_remove(&idx, vids[i]) == NANOVEC_SUCCESS);
+        }
+    }
+    for (size_t i = 0U; i < 128U; i += 4U) {
+        CHECK(nanovec_ivf_pq_update(&idx, vids[i], vecs + ((i + 5U) % N) * dim) == NANOVEC_SUCCESS);
+    }
+    CHECK(idx.live_count == 128U);
+    CHECK(nanovec_gc_ivf_pq_fragmentation(&idx) > 0.70f);
+
+    nanovec_result_t before[10], after[10];
+    size_t           bn = 0U, an = 0U;
+    CHECK(nanovec_ivf_pq_search(&idx, query, 10U, nlist, before, &bn, NULL) == NANOVEC_SUCCESS);
+    CHECK(bn == 10U);
+
+    nanovec_gc_stats_t st;
+    CHECK(nanovec_gc_compact_ivf_pq(&idx, NULL, &st) == NANOVEC_SUCCESS);
+    CHECK(st.slots_reclaimed == (N + 32U) - 128U);
+    CHECK(st.bytes_reclaimed > 0U);
+    CHECK(idx.total_count == 128U && idx.live_count == 128U && idx.id_map_tombstones == 0U);
+    CHECK(nanovec_gc_ivf_pq_fragmentation(&idx) == 0.0f);
+
+    /* Exact ADC result preservation after compaction. */
+    CHECK(nanovec_ivf_pq_search(&idx, query, 10U, nlist, after, &an, NULL) == NANOVEC_SUCCESS);
+    CHECK(an == bn);
+    for (size_t r = 0U; r < bn; ++r) {
+        CHECK(after[r].id == before[r].id && after[r].distance == before[r].distance);
+    }
+
+    /* Standalone posting list GC policy threshold test + invalid-arg checks. */
+    nanovec_posting_list_t pl;
+    CHECK(nanovec_posting_list_init(&pl, 16U, 64U) == NANOVEC_SUCCESS);
+    uint8_t dummy[16] = {0};
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        CHECK(nanovec_posting_list_append(&pl, (uint64_t)i, dummy, NULL) == NANOVEC_SUCCESS);
+    }
+    CHECK(nanovec_posting_list_mark_deleted(&pl, 0U) == NANOVEC_SUCCESS);
+    nanovec_gc_policy_t strict = nanovec_gc_policy_default(); /* 25% & min 16 dead */
+    CHECK(!nanovec_gc_should_compact_list(&pl, &strict));
+    CHECK(nanovec_gc_compact_posting_list(&pl, &strict, &st) == NANOVEC_SUCCESS);
+    CHECK(st.lists_compacted == 0U && pl.count == 64U);
+    nanovec_posting_list_destroy(&pl);
+
+    CHECK(nanovec_gc_compact_ivf(NULL, NULL, &st) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_gc_compact_ivf_pq(NULL, NULL, &st) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_gc_compact_posting_list(NULL, NULL, &st) == NANOVEC_ERR_INVALID_ARG);
+
+    nanovec_ivf_pq_destroy(&idx);
+    free(vecs);
+    free(vids);
+}
+
 int main(void) {
     test_heap_alignment_and_modes();
     test_topk_and_minmax_equivalence();
@@ -1769,6 +1974,8 @@ int main(void) {
     test_ivf_sq8_hybrid_recall_and_compression();
     test_ivf_pq_residual_l2_and_compression();
     test_ivf_pq_cosine_dot_and_edge_cases();
-    (void)printf("test_ivf: Phase 46-53 heap, flat & IVF (FP32+SQ8+PQ) tests PASSED\n");
+    test_gc_ivf_flat_and_sq8_compaction();
+    test_gc_ivf_pq_compaction_and_updates();
+    (void)printf("test_ivf: Phase 46-54 heap, flat, IVF (FP32+SQ8+PQ) & GC tests PASSED\n");
     return 0;
 }

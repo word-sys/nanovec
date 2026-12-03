@@ -183,6 +183,12 @@ nanovec_status_t nanovec_posting_list_get(
 
 uint32_t nanovec_posting_list_compact(nanovec_posting_list_t *list);
 
+enum {
+    NANOVEC_IVF_SLOT_EMPTY     = 0,
+    NANOVEC_IVF_SLOT_OCCUPIED  = 1,
+    NANOVEC_IVF_SLOT_TOMBSTONE = 2
+};
+
 typedef struct nanovec_ivf_id_slot {
     uint64_t vid;
     uint32_t cluster_id;
@@ -246,6 +252,12 @@ nanovec_status_t nanovec_ivf_index_add_batch(
 nanovec_status_t nanovec_ivf_index_remove(
     nanovec_ivf_index_t *index,
     nanovec_vid_t        vid
+);
+
+nanovec_status_t nanovec_ivf_index_update(
+    nanovec_ivf_index_t *index,
+    nanovec_vid_t        vid,
+    const float         *new_vec
 );
 
 bool nanovec_ivf_index_contains(
