@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 Barın Güzeldemirci */
 
+#include "core/alloc.h"
 #include "index/flat.h"
 #include "index/heap.h"
+#include "index/ivf.h"
 #include "math/distance.h"
 #include "quant/bq.h"
 
@@ -758,6 +760,240 @@ static void test_flat_index_mt_tombstones_and_edge_cases(void) {
     free(vids);
 }
 
+static void test_ivf_centroids_train_and_voronoi(void) {
+    const uint16_t dim            = 32U;
+    const uint32_t nlist          = 16U;
+    const size_t   per_cluster    = 60U;
+    const size_t   N              = (size_t)nlist * per_cluster;
+
+    float    *data        = (float *)malloc(N * (size_t)dim * sizeof(float));
+    float    *centers     = (float *)malloc((size_t)nlist * (size_t)dim * sizeof(float));
+    uint32_t *assignments = (uint32_t *)malloc(N * sizeof(uint32_t));
+    CHECK(data != NULL && centers != NULL && assignments != NULL);
+
+    /* Generate 16 well-separated clusters in R^32. */
+    uint64_t rng = 0x49564634390001ULL;
+    for (uint32_t c = 0U; c < nlist; ++c) {
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t raw = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+            centers[(size_t)c * dim + d] = (float)raw * 0.02f;
+        }
+        /* Strong orthogonal anchor per cluster so Voronoi cells are cleanly separable. */
+        centers[(size_t)c * dim + (c % dim)] += 12.0f;
+    }
+
+    for (uint32_t c = 0U; c < nlist; ++c) {
+        for (size_t j = 0U; j < per_cluster; ++j) {
+            size_t idx = (size_t)c * per_cluster + j;
+            for (uint16_t d = 0U; d < dim; ++d) {
+                int32_t noise = (int32_t)(rng_next(&rng) % 201ULL) - 100;
+                data[idx * dim + d] = centers[(size_t)c * dim + d] + (float)noise * 0.005f;
+            }
+        }
+    }
+
+    /* 1. L2 Voronoi training and alignment verification. */
+    nanovec_ivf_centroids_t ivf_l2;
+    CHECK(nanovec_ivf_centroids_init(&ivf_l2, dim, NANOVEC_METRIC_L2, nlist) == NANOVEC_SUCCESS);
+    CHECK(((uintptr_t)ivf_l2.centroids & 63U) == 0U);
+    CHECK(((uintptr_t)ivf_l2.cluster_sizes & 63U) == 0U);
+    CHECK(!ivf_l2.trained);
+
+    nanovec_kmeans_result_t km_res;
+    CHECK(nanovec_ivf_centroids_train(&ivf_l2, data, N, NULL, assignments, &km_res) ==
+          NANOVEC_SUCCESS);
+    CHECK(ivf_l2.trained);
+    CHECK(km_res.iters_run > 0U);
+
+    uint64_t total_assigned = 0ULL;
+    for (uint32_t c = 0U; c < nlist; ++c) {
+        CHECK(ivf_l2.cluster_sizes[c] > 0ULL);
+        total_assigned += ivf_l2.cluster_sizes[c];
+    }
+    CHECK(total_assigned == (uint64_t)N);
+
+    /* Each synthetic cluster's points should land in the same Voronoi cell. */
+    size_t consistent = 0U;
+    for (uint32_t c = 0U; c < nlist; ++c) {
+        uint32_t expected_cell = assignments[(size_t)c * per_cluster];
+        for (size_t j = 0U; j < per_cluster; ++j) {
+            if (assignments[(size_t)c * per_cluster + j] == expected_cell) {
+                consistent++;
+            }
+        }
+    }
+    CHECK(consistent * 100U >= N * 95U);
+
+    /* Batch assignment matches single assignment and training assignments. */
+    uint32_t *batch_ids   = (uint32_t *)malloc(N * sizeof(uint32_t));
+    float    *batch_dists = (float *)malloc(N * sizeof(float));
+    CHECK(batch_ids != NULL && batch_dists != NULL);
+    CHECK(nanovec_ivf_centroids_assign_batch(&ivf_l2, data, N, batch_ids, batch_dists) ==
+          NANOVEC_SUCCESS);
+    for (size_t i = 0U; i < N; ++i) {
+        CHECK(batch_ids[i] == assignments[i]);
+        CHECK(batch_dists[i] >= 0.0f);
+    }
+
+    /* 2. COSINE spherical training with wildly varying vector scales (0.1x to 50x). */
+    float *cos_data = (float *)malloc(N * (size_t)dim * sizeof(float));
+    CHECK(cos_data != NULL);
+    for (size_t i = 0U; i < N; ++i) {
+        float scale = 0.1f + (float)(rng_next(&rng) % 500ULL) * 0.1f;
+        for (uint16_t d = 0U; d < dim; ++d) {
+            cos_data[i * dim + d] = data[i * dim + d] * scale;
+        }
+    }
+    nanovec_ivf_centroids_t ivf_cos;
+    CHECK(nanovec_ivf_centroids_init(&ivf_cos, dim, NANOVEC_METRIC_COSINE, nlist) == NANOVEC_SUCCESS);
+    CHECK(ivf_cos.spherical);
+    CHECK(nanovec_ivf_centroids_train(&ivf_cos, cos_data, N, NULL, assignments, NULL) ==
+          NANOVEC_SUCCESS);
+    /* Verify trained spherical centroids have unit L2 norm (~1.0). */
+    for (uint32_t c = 0U; c < nlist; ++c) {
+        const float *cp   = nanovec_ivf_centroid_ptr(&ivf_cos, c);
+        double       norm = 0.0;
+        for (uint16_t d = 0U; d < dim; ++d) {
+            norm += (double)cp[d] * (double)cp[d];
+        }
+        CHECK(fabs(sqrt(norm) - 1.0) < 1e-4);
+    }
+
+    /* 3. DOT metric training & routing. */
+    nanovec_ivf_centroids_t ivf_dot;
+    CHECK(nanovec_ivf_centroids_init(&ivf_dot, dim, NANOVEC_METRIC_DOT, nlist) == NANOVEC_SUCCESS);
+    CHECK(nanovec_ivf_centroids_train(&ivf_dot, data, N, NULL, NULL, NULL) == NANOVEC_SUCCESS);
+    CHECK(ivf_dot.trained);
+
+    /* Invalid args / unsupported metric checks. */
+    nanovec_ivf_centroids_t bad_ivf;
+    CHECK(nanovec_ivf_centroids_init(&bad_ivf, dim, NANOVEC_METRIC_HAMMING, nlist) ==
+          NANOVEC_ERR_UNSUPPORTED);
+    CHECK(nanovec_ivf_centroids_init(&bad_ivf, 0U, NANOVEC_METRIC_L2, nlist) ==
+          NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_ivf_centroids_init(&bad_ivf, dim, NANOVEC_METRIC_L2, 0U) ==
+          NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_ivf_centroids_train(&ivf_l2, data, (size_t)nlist - 1U, NULL, NULL, NULL) ==
+          NANOVEC_ERR_INVALID_ARG);
+
+    nanovec_ivf_centroids_destroy(&ivf_l2);
+    nanovec_ivf_centroids_destroy(&ivf_cos);
+    nanovec_ivf_centroids_destroy(&ivf_dot);
+    free(cos_data);
+    free(batch_ids);
+    free(batch_dists);
+    free(data);
+    free(centers);
+    free(assignments);
+}
+
+static void test_ivf_centroids_route_and_serialize(void) {
+    const uint16_t         dim        = 64U;
+    const uint32_t         nlist      = 96U; /* > NANOVEC_IVF_STACK_NPROBE (64) */
+    const nanovec_metric_t metrics[3] = {
+        NANOVEC_METRIC_L2,
+        NANOVEC_METRIC_COSINE,
+        NANOVEC_METRIC_DOT
+    };
+    const uint32_t nprobes[5] = {0U, 1U, 8U, 72U, 128U};
+
+    float *raw_cents = (float *)malloc((size_t)nlist * (size_t)dim * sizeof(float));
+    float *query     = (float *)malloc((size_t)dim * sizeof(float));
+    CHECK(raw_cents != NULL && query != NULL);
+
+    uint64_t rng = 0x524F555445495646ULL;
+    for (size_t i = 0U; i < (size_t)nlist * (size_t)dim; ++i) {
+        int32_t raw = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+        raw_cents[i] = (float)raw * 0.01f;
+    }
+    for (uint16_t d = 0U; d < dim; ++d) {
+        int32_t raw = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+        query[d] = (float)raw * 0.01f;
+    }
+
+    for (size_t mi = 0U; mi < 3U; ++mi) {
+        nanovec_metric_t        metric = metrics[mi];
+        nanovec_ivf_centroids_t ivf;
+        CHECK(nanovec_ivf_centroids_init(&ivf, dim, metric, nlist) == NANOVEC_SUCCESS);
+        CHECK(nanovec_ivf_centroids_set(&ivf, raw_cents, nlist) == NANOVEC_SUCCESS);
+
+        for (size_t pi = 0U; pi < 5U; ++pi) {
+            uint32_t             p      = nprobes[pi];
+            size_t               expect = (p < nlist) ? (size_t)p : (size_t)nlist;
+            nanovec_ivf_probe_t  probes[96];
+            nanovec_result_t     ref[96];
+            size_t               got_n  = 0U;
+            size_t               ref_n  = 0U;
+
+            CHECK(nanovec_ivf_centroids_route(&ivf, query, p, (p > 0U) ? probes : NULL, &got_n) ==
+                  NANOVEC_SUCCESS);
+            CHECK(got_n == expect);
+
+            if (expect > 0U) {
+                CHECK(nanovec_flat_search(
+                          query, ivf.centroids, NULL, (size_t)nlist, dim, metric,
+                          (uint32_t)expect, ref, &ref_n
+                      ) == NANOVEC_SUCCESS);
+                CHECK(ref_n == expect);
+                for (size_t k = 0U; k < expect; ++k) {
+                    CHECK((uint64_t)probes[k].cluster_id == ref[k].id);
+                    CHECK(probes[k].distance == ref[k].distance);
+                }
+            }
+        }
+
+        /* Serialize -> Deserialize & Zero-Copy 64B Overlay round-trip. */
+        size_t   ser_sz  = nanovec_ivf_centroids_serialized_size(nlist, dim);
+        CHECK(ser_sz >= NANOVEC_IVF_CENTROIDS_HDR_SZ + (size_t)nlist * dim * sizeof(float));
+        CHECK((ser_sz % NANOVEC_CACHE_LINE) == 0U);
+
+        uint8_t *buf = (uint8_t *)nanovec_aligned_alloc(NANOVEC_CACHE_LINE, ser_sz);
+        CHECK(buf != NULL);
+        size_t written = 0U;
+        CHECK(nanovec_ivf_centroids_serialize(&ivf, buf, ser_sz, &written) == NANOVEC_SUCCESS);
+        CHECK(written == ser_sz);
+
+        nanovec_ivf_centroids_t dec, ovl;
+        CHECK(nanovec_ivf_centroids_deserialize(buf, written, &dec) == NANOVEC_SUCCESS);
+        CHECK(dec.owns_mem && dec.trained && dec.nlist == nlist && dec.dim == dim &&
+              dec.metric == metric);
+        CHECK(memcmp(dec.centroids, ivf.centroids, (size_t)nlist * dim * sizeof(float)) == 0);
+
+        CHECK(nanovec_ivf_centroids_overlay(buf, written, &ovl) == NANOVEC_SUCCESS);
+        CHECK(!ovl.owns_mem && ovl.trained && ovl.nlist == nlist && ovl.dim == dim &&
+              ovl.metric == metric);
+        CHECK(((uintptr_t)ovl.centroids & 63U) == 0U);
+        CHECK((const uint8_t *)ovl.centroids == buf + NANOVEC_IVF_CENTROIDS_HDR_SZ);
+
+        nanovec_ivf_probe_t p_orig[8], p_ovl[8];
+        size_t              n1 = 0U, n2 = 0U;
+        CHECK(nanovec_ivf_centroids_route(&ivf, query, 8U, p_orig, &n1) == NANOVEC_SUCCESS);
+        CHECK(nanovec_ivf_centroids_route(&ovl, query, 8U, p_ovl, &n2) == NANOVEC_SUCCESS);
+        CHECK(n1 == 8U && n2 == 8U);
+        for (size_t k = 0U; k < 8U; ++k) {
+            CHECK(p_orig[k].cluster_id == p_ovl[k].cluster_id &&
+                  p_orig[k].distance == p_ovl[k].distance);
+        }
+
+        /* Unaligned overlay rejected; checksum & magic corruption detected. */
+        nanovec_ivf_centroids_t bad;
+        CHECK(nanovec_ivf_centroids_overlay(buf + 1U, written - 1U, &bad) == NANOVEC_ERR_INVALID_ARG);
+        buf[NANOVEC_IVF_CENTROIDS_HDR_SZ + 7U] ^= 0xFFU;
+        CHECK(nanovec_ivf_centroids_deserialize(buf, written, &bad) == NANOVEC_ERR_CORRUPT);
+        CHECK(nanovec_ivf_centroids_overlay(buf, written, &bad) == NANOVEC_ERR_CORRUPT);
+        buf[0] ^= 0xFFU;
+        CHECK(nanovec_ivf_centroids_deserialize(buf, written, &bad) == NANOVEC_ERR_CORRUPT);
+
+        nanovec_ivf_centroids_destroy(&ovl);
+        nanovec_ivf_centroids_destroy(&dec);
+        nanovec_aligned_free(buf);
+        nanovec_ivf_centroids_destroy(&ivf);
+    }
+
+    free(raw_cents);
+    free(query);
+}
+
 int main(void) {
     test_heap_alignment_and_modes();
     test_topk_and_minmax_equivalence();
@@ -768,6 +1004,8 @@ int main(void) {
     test_flat_mt_choose_threads();
     test_flat_mt_exact_parity_all_metrics();
     test_flat_index_mt_tombstones_and_edge_cases();
-    (void)printf("test_ivf: Phase 46-48 heap & flat (ST+MT) tests PASSED\n");
+    test_ivf_centroids_train_and_voronoi();
+    test_ivf_centroids_route_and_serialize();
+    (void)printf("test_ivf: Phase 46-49 heap, flat (ST+MT) & IVF centroid tests PASSED\n");
     return 0;
 }
