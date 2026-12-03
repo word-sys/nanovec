@@ -4,6 +4,7 @@
 #include "index/ivf.h"
 #include "core/alloc.h"
 #include "core/error.h"
+#include "index/flat.h"
 #include "index/heap.h"
 #include "math/distance.h"
 #include "math/prefetch.h"
@@ -1318,4 +1319,139 @@ const nanovec_posting_list_t *nanovec_ivf_index_list(
         return NULL;
     }
     return &index->lists[cluster_id];
+}
+
+/* ==========================================================================
+ * Phase 51: Multi-Probe IVF Search Routing Algorithm
+ * ========================================================================== */
+
+nanovec_status_t nanovec_ivf_index_search(
+    const nanovec_ivf_index_t  *index,
+    const float                *query,
+    uint32_t                    top_k,
+    uint32_t                    nprobe,
+    nanovec_result_t           *out_results,
+    size_t                     *out_count,
+    nanovec_ivf_search_stats_t *out_stats
+) {
+    if (out_count != NULL) {
+        *out_count = 0U;
+    }
+    if (out_stats != NULL) {
+        memset(out_stats, 0, sizeof(*out_stats));
+    }
+
+    if (NANOVEC_UNLIKELY(
+            index == NULL || !index->initialized || !index->coarse.trained ||
+            query == NULL || out_count == NULL || (top_k > 0U && out_results == NULL)
+        )) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid ivf_index_search args (index must be initialized and trained)"
+        );
+    }
+
+    if (top_k == 0U || nprobe == 0U || index->live_count == 0U || index->coarse.nlist == 0U) {
+        return NANOVEC_SUCCESS;
+    }
+
+    /* Step 1: Coarse routing — select top-P closest Voronoi centroids. */
+    size_t eff_probe = ((size_t)nprobe < (size_t)index->coarse.nlist)
+        ? (size_t)nprobe
+        : (size_t)index->coarse.nlist;
+
+    nanovec_ivf_probe_t  stack_probes[NANOVEC_IVF_STACK_NPROBE];
+    nanovec_ivf_probe_t *probes      = stack_probes;
+    bool                 heap_probes = false;
+    if (eff_probe > NANOVEC_IVF_STACK_NPROBE) {
+        probes = (nanovec_ivf_probe_t *)nanovec_aligned_alloc(
+            NANOVEC_CACHE_LINE,
+            nanovec_align_up(eff_probe * sizeof(nanovec_ivf_probe_t), NANOVEC_CACHE_LINE)
+        );
+        if (NANOVEC_UNLIKELY(probes == NULL)) {
+            return NANOVEC_ERR_OOM;
+        }
+        heap_probes = true;
+    }
+
+    size_t           num_probed = 0U;
+    nanovec_status_t st = nanovec_ivf_centroids_route(
+        &index->coarse, query, (uint32_t)eff_probe, probes, &num_probed
+    );
+    if (st != NANOVEC_SUCCESS) {
+        if (heap_probes) {
+            nanovec_aligned_free(probes);
+        }
+        return st;
+    }
+
+    /* Step 2: Scan only posting lists of the selected clusters into a shared bounded top-K heap. */
+    size_t eff_k = ((size_t)top_k < index->live_count) ? (size_t)top_k : index->live_count;
+
+    NANOVEC_ALIGNAS(NANOVEC_CACHE_LINE) nanovec_heap_item_t stack_heap[NANOVEC_IVF_STACK_TOPK];
+    nanovec_heap_t heap;
+    if (eff_k <= NANOVEC_IVF_STACK_TOPK) {
+        st = nanovec_heap_init_buffer(&heap, stack_heap, eff_k, NANOVEC_HEAP_MAX);
+    } else {
+        st = nanovec_heap_init(&heap, eff_k, NANOVEC_HEAP_MAX);
+    }
+    if (st != NANOVEC_SUCCESS) {
+        if (heap_probes) {
+            nanovec_aligned_free(probes);
+        }
+        return st;
+    }
+
+    uint32_t nonempty_probed = 0U;
+    size_t   vectors_scanned = 0U;
+
+    for (size_t p = 0U; p < num_probed; ++p) {
+        uint32_t cid = probes[p].cluster_id;
+        const nanovec_posting_list_t *pl = &index->lists[cid];
+        if (pl->live_count == 0U || pl->count == 0U) {
+            continue;
+        }
+
+        nonempty_probed++;
+        vectors_scanned += (size_t)pl->live_count;
+
+        if (index->quant == NANOVEC_QUANT_NONE) {
+            st = nanovec_flat_scan_f32(
+                query,
+                (const float *)pl->vectors,
+                pl->vids,
+                0ULL,
+                (size_t)pl->count,
+                index->coarse.dim,
+                index->coarse.metric,
+                pl->tombstones,
+                &heap
+            );
+            if (st != NANOVEC_SUCCESS) {
+                break;
+            }
+        } else {
+            st = (nanovec_status_t)nanovec_set_error(
+                NANOVEC_ERR_UNSUPPORTED,
+                "unsupported IVF quant mode %d",
+                (int)index->quant
+            );
+            break;
+        }
+    }
+
+    if (st == NANOVEC_SUCCESS) {
+        *out_count = nanovec_heap_to_results(&heap, out_results, eff_k);
+        if (out_stats != NULL) {
+            out_stats->clusters_probed = (uint32_t)num_probed;
+            out_stats->nonempty_probed = nonempty_probed;
+            out_stats->vectors_scanned = vectors_scanned;
+        }
+    }
+
+    nanovec_heap_destroy(&heap);
+    if (heap_probes) {
+        nanovec_aligned_free(probes);
+    }
+    return st;
 }

@@ -255,4 +255,26 @@ const nanovec_posting_list_t *nanovec_ivf_index_list(
     uint32_t                   cluster_id
 );
 
+/* --------------------------------------------------------------------------
+ * Phase 51: Multi-Probe IVF Search Routing Algorithm
+ * -------------------------------------------------------------------------- */
+
+#define NANOVEC_IVF_STACK_TOPK 64U
+
+typedef struct nanovec_ivf_search_stats {
+    uint32_t clusters_probed; /* Actual clusters routed (min(nprobe, nlist)) */
+    uint32_t nonempty_probed; /* Probed clusters containing >= 1 live vector */
+    size_t   vectors_scanned; /* Total live vectors evaluated across probed lists */
+} nanovec_ivf_search_stats_t;
+
+nanovec_status_t nanovec_ivf_index_search(
+    const nanovec_ivf_index_t  *index,
+    const float                *query,
+    uint32_t                    top_k,
+    uint32_t                    nprobe,
+    nanovec_result_t           *out_results,
+    size_t                     *out_count,
+    nanovec_ivf_search_stats_t *out_stats
+);
+
 #endif /* NANOVEC_INDEX_IVF_H */
