@@ -7,7 +7,9 @@
 #include "core/types.h"
 #include "index/heap.h"
 
-#define NANOVEC_FLAT_STACK_TOPK 64U
+#define NANOVEC_FLAT_STACK_TOPK        64U
+#define NANOVEC_FLAT_MT_MIN_PER_THREAD 1024U
+#define NANOVEC_FLAT_MT_MAX_THREADS    256U
 
 typedef struct nanovec_flat_slot {
     uint64_t vid;
@@ -70,6 +72,21 @@ nanovec_status_t nanovec_flat_search(
     size_t              *out_count
 );
 
+uint32_t nanovec_flat_choose_threads(size_t count, uint32_t requested_threads);
+
+nanovec_status_t nanovec_flat_search_mt(
+    const void          *query,
+    const void          *vectors,
+    const nanovec_vid_t *vids,
+    size_t               count,
+    uint16_t             dim,
+    nanovec_metric_t     metric,
+    uint32_t             top_k,
+    uint32_t             num_threads,
+    nanovec_result_t    *out_results,
+    size_t              *out_count
+);
+
 nanovec_status_t nanovec_flat_index_init(
     nanovec_flat_index_t *index,
     uint16_t              dim,
@@ -106,6 +123,15 @@ nanovec_status_t nanovec_flat_index_search(
     const nanovec_flat_index_t *index,
     const void                 *query,
     uint32_t                    top_k,
+    nanovec_result_t           *out_results,
+    size_t                     *out_count
+);
+
+nanovec_status_t nanovec_flat_index_search_mt(
+    const nanovec_flat_index_t *index,
+    const void                 *query,
+    uint32_t                    top_k,
+    uint32_t                    num_threads,
     nanovec_result_t           *out_results,
     size_t                     *out_count
 );

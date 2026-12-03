@@ -2,10 +2,7 @@
 /* Copyright (c) 2026 Barın Güzeldemirci */
 
 #include "index/flat.h"
-#include "index/flat.h"
 #include "index/heap.h"
-#include "math/distance.h"
-#include "quant/bq.h"
 #include "math/distance.h"
 #include "quant/bq.h"
 
@@ -532,6 +529,235 @@ static void test_flat_index_crud_compact_and_edge_cases(void) {
     CHECK(nanovec_flat_index_init(&bad_idx, 0U, NANOVEC_METRIC_L2, 8U) == NANOVEC_ERR_INVALID_ARG);
 }
 
+static void test_flat_mt_choose_threads(void) {
+    CHECK(nanovec_flat_choose_threads(0U, 0U) == 1U);
+    CHECK(nanovec_flat_choose_threads(1U, 8U) == 1U);
+    CHECK(nanovec_flat_choose_threads(10000U, 1U) == 1U);
+    CHECK(nanovec_flat_choose_threads(500U, 0U) == 1U);
+    CHECK(nanovec_flat_choose_threads(NANOVEC_FLAT_MT_MIN_PER_THREAD, 0U) == 1U);
+    CHECK(nanovec_flat_choose_threads(5U, 16U) == 5U);
+    CHECK(nanovec_flat_choose_threads(100000U, 4U) == 4U);
+    CHECK(nanovec_flat_choose_threads(100000U, NANOVEC_FLAT_MT_MAX_THREADS + 50U) ==
+          NANOVEC_FLAT_MT_MAX_THREADS);
+    uint32_t auto_n = nanovec_flat_choose_threads(100000U, 0U);
+    CHECK(auto_n >= 1U && auto_n <= NANOVEC_FLAT_MT_MAX_THREADS);
+}
+
+static void test_flat_mt_exact_parity_all_metrics(void) {
+    const nanovec_metric_t f32_metrics[3] = {
+        NANOVEC_METRIC_L2,
+        NANOVEC_METRIC_COSINE,
+        NANOVEC_METRIC_DOT
+    };
+    const uint32_t thread_counts[7] = {0U, 1U, 2U, 3U, 4U, 7U, 19U};
+    const uint16_t dim              = 67U;
+    const size_t   N                = 4111U; /* Prime count to stress uneven partition splits. */
+    const uint32_t K                = 25U;
+
+    float    *vecs = (float *)malloc(N * (size_t)dim * sizeof(float));
+    float    *q    = (float *)malloc((size_t)dim * sizeof(float));
+    uint64_t *vids = (uint64_t *)malloc(N * sizeof(uint64_t));
+    CHECK(vecs != NULL && q != NULL && vids != NULL);
+
+    uint64_t rng = 0x48F1A75CA110BEEFULL;
+    for (size_t i = 0U; i < N; ++i) {
+        /* Non-monotonic VIDs to test tie-breaking across partitions. */
+        vids[i] = ((uint64_t)(N - i) * 31ULL) ^ 0x55AAULL;
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t raw = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+            vecs[i * (size_t)dim + d] = (float)raw * 0.01f;
+        }
+    }
+    for (uint16_t d = 0U; d < dim; ++d) {
+        int32_t raw = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+        q[d] = (float)raw * 0.01f;
+    }
+
+    /* Inject exact duplicate vectors spread across different partitions to stress tie-breaking. */
+    for (size_t dup = 0U; dup < 12U; ++dup) {
+        size_t pos = dup * (N / 12U);
+        memcpy(vecs + pos * (size_t)dim, q, (size_t)dim * sizeof(float));
+    }
+
+    nanovec_result_t ref_explicit[25];
+    nanovec_result_t ref_implicit[25];
+    nanovec_result_t got[25];
+    size_t           ref_n = 0U;
+    size_t           got_n = 0U;
+
+    for (size_t mi = 0U; mi < 3U; ++mi) {
+        nanovec_metric_t metric = f32_metrics[mi];
+        CHECK(nanovec_flat_search(q, vecs, vids, N, dim, metric, K, ref_explicit, &ref_n) ==
+              NANOVEC_SUCCESS);
+        CHECK(ref_n == K);
+        CHECK(nanovec_flat_search(q, vecs, NULL, N, dim, metric, K, ref_implicit, &ref_n) ==
+              NANOVEC_SUCCESS);
+        CHECK(ref_n == K);
+
+        for (size_t ti = 0U; ti < 7U; ++ti) {
+            uint32_t nt = thread_counts[ti];
+
+            CHECK(nanovec_flat_search_mt(q, vecs, vids, N, dim, metric, K, nt, got, &got_n) ==
+                  NANOVEC_SUCCESS);
+            CHECK(got_n == K);
+            for (size_t k = 0U; k < K; ++k) {
+                CHECK(got[k].id == ref_explicit[k].id);
+                CHECK(got[k].distance == ref_explicit[k].distance);
+            }
+
+            CHECK(nanovec_flat_search_mt(q, vecs, NULL, N, dim, metric, K, nt, got, &got_n) ==
+                  NANOVEC_SUCCESS);
+            CHECK(got_n == K);
+            for (size_t k = 0U; k < K; ++k) {
+                CHECK(got[k].id == ref_implicit[k].id);
+                CHECK(got[k].distance == ref_implicit[k].distance);
+            }
+        }
+    }
+
+    /* Large top_k (> NANOVEC_FLAT_STACK_TOPK) and top_k > N edge cases. */
+    const uint32_t K_big = 128U;
+    nanovec_result_t *ref_big = (nanovec_result_t *)malloc(K_big * sizeof(nanovec_result_t));
+    nanovec_result_t *got_big = (nanovec_result_t *)malloc(K_big * sizeof(nanovec_result_t));
+    CHECK(ref_big != NULL && got_big != NULL);
+    CHECK(nanovec_flat_search(q, vecs, vids, N, dim, NANOVEC_METRIC_L2, K_big, ref_big, &ref_n) ==
+          NANOVEC_SUCCESS);
+    CHECK(nanovec_flat_search_mt(q, vecs, vids, N, dim, NANOVEC_METRIC_L2, K_big, 5U, got_big, &got_n) ==
+          NANOVEC_SUCCESS);
+    CHECK(got_n == ref_n && got_n == K_big);
+    for (size_t k = 0U; k < K_big; ++k) {
+        CHECK(got_big[k].id == ref_big[k].id && got_big[k].distance == ref_big[k].distance);
+    }
+
+    /* Tiny dataset where requested threads > count and top_k > count. */
+    CHECK(nanovec_flat_search(q, vecs, vids, 7U, dim, NANOVEC_METRIC_L2, 20U, ref_big, &ref_n) ==
+          NANOVEC_SUCCESS);
+    CHECK(nanovec_flat_search_mt(q, vecs, vids, 7U, dim, NANOVEC_METRIC_L2, 20U, 16U, got_big, &got_n) ==
+          NANOVEC_SUCCESS);
+    CHECK(got_n == 7U && ref_n == 7U);
+    for (size_t k = 0U; k < 7U; ++k) {
+        CHECK(got_big[k].id == ref_big[k].id && got_big[k].distance == ref_big[k].distance);
+    }
+    free(ref_big);
+    free(got_big);
+
+    /* Hamming multi-threaded parity test (including ties and >16 threads). */
+    const uint16_t bdim  = 256U;
+    const uint32_t words = nanovec_bq_num_words(bdim);
+    uint64_t      *bvecs = (uint64_t *)malloc(N * (size_t)words * sizeof(uint64_t));
+    uint64_t       bq[4];
+    CHECK(bvecs != NULL);
+    for (uint32_t w = 0U; w < words; ++w) bq[w] = rng_next(&rng);
+    for (size_t i = 0U; i < N; ++i) {
+        for (uint32_t w = 0U; w < words; ++w) {
+            bvecs[i * (size_t)words + w] = rng_next(&rng);
+        }
+    }
+    CHECK(nanovec_flat_search(bq, bvecs, vids, N, bdim, NANOVEC_METRIC_HAMMING, K, ref_explicit, &ref_n) ==
+          NANOVEC_SUCCESS);
+    CHECK(ref_n == K);
+    for (size_t ti = 0U; ti < 7U; ++ti) {
+        uint32_t nt = thread_counts[ti];
+        CHECK(nanovec_flat_search_mt(bq, bvecs, vids, N, bdim, NANOVEC_METRIC_HAMMING, K, nt, got, &got_n) ==
+              NANOVEC_SUCCESS);
+        CHECK(got_n == K);
+        for (size_t k = 0U; k < K; ++k) {
+            CHECK(got[k].id == ref_explicit[k].id && got[k].distance == ref_explicit[k].distance);
+        }
+    }
+
+    free(bvecs);
+    free(vecs);
+    free(q);
+    free(vids);
+}
+
+static void test_flat_index_mt_tombstones_and_edge_cases(void) {
+    const uint16_t dim = 48U;
+    const size_t   N   = 2053U; /* Prime count; non-byte-aligned partition cuts stress tombstone offsets. */
+    const uint32_t K   = 15U;
+
+    nanovec_flat_index_t idx;
+    CHECK(nanovec_flat_index_init(&idx, dim, NANOVEC_METRIC_COSINE, 64U) == NANOVEC_SUCCESS);
+
+    float    *vecs = (float *)malloc(N * (size_t)dim * sizeof(float));
+    uint64_t *vids = (uint64_t *)malloc(N * sizeof(uint64_t));
+    float     query[48];
+    CHECK(vecs != NULL && vids != NULL);
+
+    uint64_t rng = 0xDEADBEEF4848ULL;
+    for (size_t i = 0U; i < N; ++i) {
+        vids[i] = 50000ULL + (uint64_t)i * 3ULL;
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t raw = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+            vecs[i * (size_t)dim + d] = (float)raw * 0.005f;
+        }
+    }
+    for (uint16_t d = 0U; d < dim; ++d) {
+        int32_t raw = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+        query[d] = (float)raw * 0.005f;
+    }
+
+    CHECK(nanovec_flat_index_add_batch(&idx, vids, vecs, N) == NANOVEC_SUCCESS);
+
+    /* Remove ~40% of vectors including items near uneven partition boundaries. */
+    for (size_t i = 0U; i < N; ++i) {
+        if ((i % 5U) == 0U || (i % 7U) == 3U) {
+            CHECK(nanovec_flat_index_remove(&idx, vids[i]) == NANOVEC_SUCCESS);
+        }
+    }
+
+    nanovec_result_t ref[15];
+    nanovec_result_t got[15];
+    size_t           ref_n = 0U;
+    size_t           got_n = 0U;
+
+    CHECK(nanovec_flat_index_search(&idx, query, K, ref, &ref_n) == NANOVEC_SUCCESS);
+    CHECK(ref_n == K);
+
+    const uint32_t nts[6] = {0U, 2U, 3U, 5U, 8U, 19U};
+    for (size_t ti = 0U; ti < 6U; ++ti) {
+        CHECK(nanovec_flat_index_search_mt(&idx, query, K, nts[ti], got, &got_n) == NANOVEC_SUCCESS);
+        CHECK(got_n == K);
+        for (size_t k = 0U; k < K; ++k) {
+            CHECK(got[k].id == ref[k].id && got[k].distance == ref[k].distance);
+            CHECK(nanovec_flat_index_contains(&idx, got[k].id));
+        }
+    }
+
+    /* Compact and verify MT parity again. */
+    CHECK(nanovec_flat_index_compact(&idx) == NANOVEC_SUCCESS);
+    CHECK(nanovec_flat_index_search_mt(&idx, query, K, 4U, got, &got_n) == NANOVEC_SUCCESS);
+    CHECK(got_n == K);
+    for (size_t k = 0U; k < K; ++k) {
+        CHECK(got[k].id == ref[k].id && got[k].distance == ref[k].distance);
+    }
+
+    /* Remove every remaining vector: MT search must return 0 results cleanly. */
+    for (size_t i = 0U; i < N; ++i) {
+        (void)nanovec_flat_index_remove(&idx, vids[i]);
+    }
+    CHECK(idx.live_count == 0U);
+    CHECK(nanovec_flat_index_search_mt(&idx, query, K, 4U, got, &got_n) == NANOVEC_SUCCESS);
+    CHECK(got_n == 0U);
+
+    /* Invalid-arg checks for MT APIs. */
+    CHECK(nanovec_flat_index_search_mt(NULL, query, K, 4U, got, &got_n) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_flat_index_search_mt(&idx, NULL, K, 4U, got, &got_n) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_flat_search_mt(NULL, vecs, vids, N, dim, NANOVEC_METRIC_L2, K, 4U, got, &got_n) ==
+          NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_flat_search_mt(query, vecs, vids, 0U, dim, NANOVEC_METRIC_L2, K, 4U, got, &got_n) ==
+          NANOVEC_SUCCESS);
+    CHECK(got_n == 0U);
+    CHECK(nanovec_flat_search_mt(query, vecs, vids, N, dim, NANOVEC_METRIC_L2, 0U, 4U, NULL, &got_n) ==
+          NANOVEC_SUCCESS);
+    CHECK(got_n == 0U);
+
+    nanovec_flat_index_destroy(&idx);
+    free(vecs);
+    free(vids);
+}
+
 int main(void) {
     test_heap_alignment_and_modes();
     test_topk_and_minmax_equivalence();
@@ -539,6 +765,9 @@ int main(void) {
     test_min_heap_and_merge();
     test_flat_search_all_metrics_and_sizes();
     test_flat_index_crud_compact_and_edge_cases();
-    (void)printf("test_ivf: Phase 46-47 heap & flat tests PASSED\n");
+    test_flat_mt_choose_threads();
+    test_flat_mt_exact_parity_all_metrics();
+    test_flat_index_mt_tombstones_and_edge_cases();
+    (void)printf("test_ivf: Phase 46-48 heap & flat (ST+MT) tests PASSED\n");
     return 0;
 }
