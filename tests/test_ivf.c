@@ -1395,6 +1395,158 @@ static void test_ivf_multiprobe_tombstones_large_nprobe_and_edges(void) {
     free(vids);
 }
 
+static void test_ivf_sq8_hybrid_recall_and_compression(void) {
+    const uint16_t         dim        = 128U;
+    const uint32_t         nlist      = 32U;
+    const size_t           N          = 2048U;
+    const size_t           Q          = 30U;
+    const uint32_t         K          = 10U;
+    const nanovec_metric_t metrics[3] = {
+        NANOVEC_METRIC_L2,
+        NANOVEC_METRIC_COSINE,
+        NANOVEC_METRIC_DOT
+    };
+
+    float    *centers = (float *)malloc((size_t)nlist * (size_t)dim * sizeof(float));
+    float    *vecs    = (float *)malloc(N * (size_t)dim * sizeof(float));
+    uint64_t *vids    = (uint64_t *)malloc(N * sizeof(uint64_t));
+    float    *queries = (float *)malloc(Q * (size_t)dim * sizeof(float));
+    CHECK(centers != NULL && vecs != NULL && vids != NULL && queries != NULL);
+
+    uint64_t rng = 0x5252495646535138ULL;
+    for (uint32_t c = 0U; c < nlist; ++c) {
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t raw = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+            centers[(size_t)c * dim + d] = (float)raw * 0.004f;
+        }
+        centers[(size_t)c * dim + (c % dim)] += 2.5f;
+    }
+    for (size_t i = 0U; i < N; ++i) {
+        vids[i] = 90000ULL + (uint64_t)i * 2ULL;
+        uint32_t c = (uint32_t)(i % nlist);
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t noise = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+            vecs[i * dim + d] = centers[(size_t)c * dim + d] + (float)noise * 0.001f;
+        }
+    }
+    for (size_t q = 0U; q < Q; ++q) {
+        uint32_t c = (uint32_t)(rng_next(&rng) % nlist);
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t noise = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+            queries[q * dim + d] = centers[(size_t)c * dim + d] + (float)noise * 0.0015f;
+        }
+    }
+
+    for (size_t mi = 0U; mi < 3U; ++mi) {
+        nanovec_metric_t    metric = metrics[mi];
+        nanovec_ivf_index_t idx;
+        CHECK(nanovec_ivf_index_init_sq8(&idx, dim, metric, nlist, true) == NANOVEC_SUCCESS);
+        CHECK(idx.quant == NANOVEC_QUANT_SQ8);
+        if (metric == NANOVEC_METRIC_DOT) {
+            CHECK(idx.stride_bytes == (uint32_t)dim); /* Exact 4.0x compression */
+        } else {
+            CHECK(idx.stride_bytes == (uint32_t)dim + (uint32_t)sizeof(float));
+        }
+
+        /* Must reject add/search before train. */
+        CHECK(nanovec_ivf_index_add(&idx, vids[0], vecs) == NANOVEC_ERR_INVALID_ARG);
+
+        CHECK(nanovec_ivf_index_train(&idx, vecs, N, NULL, NULL) == NANOVEC_SUCCESS);
+        CHECK(idx.coarse.trained && idx.sq8.trained);
+        CHECK(nanovec_ivf_index_add_batch(&idx, vids, vecs, N - 20U) == NANOVEC_SUCCESS);
+        for (size_t i = N - 20U; i < N; ++i) {
+            CHECK(nanovec_ivf_index_add(&idx, vids[i], vecs + i * dim) == NANOVEC_SUCCESS);
+        }
+        CHECK(idx.live_count == N && idx.total_count == N);
+
+        /* Verify SQ8 get() decodes within tight reconstruction error. */
+        float recon[128];
+        CHECK(nanovec_ivf_index_get(&idx, vids[42], recon, NULL) == NANOVEC_SUCCESS);
+        double mse = 0.0;
+        for (uint16_t d = 0U; d < dim; ++d) {
+            double diff = (double)recon[d] - (double)vecs[42U * dim + d];
+            mse += diff * diff;
+        }
+        mse /= (double)dim;
+        CHECK(mse < 1e-3);
+
+        /* Verify Recall@10 vs FP32 brute-force ground truth at nprobe=8 and full probe. */
+        size_t hits_p8   = 0U;
+        size_t hits_full = 0U;
+        for (size_t q = 0U; q < Q; ++q) {
+            const float     *qv = queries + q * dim;
+            nanovec_result_t truth[10], got8[10], got_full[10];
+            size_t           tn = 0U, n8 = 0U, nf = 0U;
+            nanovec_ivf_search_stats_t st8, stf;
+
+            CHECK(nanovec_flat_search(qv, vecs, vids, N, dim, metric, K, truth, &tn) ==
+                  NANOVEC_SUCCESS);
+            CHECK(nanovec_ivf_index_search(&idx, qv, K, 8U, got8, &n8, &st8) == NANOVEC_SUCCESS);
+            CHECK(nanovec_ivf_index_search(&idx, qv, K, nlist, got_full, &nf, &stf) ==
+                  NANOVEC_SUCCESS);
+            CHECK(tn == K && nf == K && stf.vectors_scanned == N);
+
+            for (size_t r = 1U; r < nf; ++r) {
+                CHECK(got_full[r - 1U].distance <= got_full[r].distance);
+            }
+            hits_p8   += count_recall_hits(got8, n8, truth, tn);
+            hits_full += count_recall_hits(got_full, nf, truth, tn);
+        }
+
+        double recall_p8   = (double)hits_p8 / (double)(Q * K);
+        double recall_full = (double)hits_full / (double)(Q * K);
+        CHECK(recall_full >= recall_p8 - 1e-9);
+        CHECK(recall_full >= 0.90);
+        if (metric != NANOVEC_METRIC_DOT) {
+            CHECK(recall_p8 >= 0.88);
+        }
+
+        /* Verify tombstoning skips deleted vectors in SQ8 scan. */
+        nanovec_result_t before[5], after[5];
+        size_t           bn = 0U, an = 0U;
+        CHECK(nanovec_ivf_index_search(&idx, queries, 5U, nlist, before, &bn, NULL) ==
+              NANOVEC_SUCCESS);
+        CHECK(bn == 5U);
+        CHECK(nanovec_ivf_index_remove(&idx, before[0].id) == NANOVEC_SUCCESS);
+        CHECK(nanovec_ivf_index_search(&idx, queries, 5U, nlist, after, &an, NULL) ==
+              NANOVEC_SUCCESS);
+        CHECK(an == 5U);
+        for (size_t r = 0U; r < an; ++r) {
+            CHECK(after[r].id != before[0].id);
+        }
+
+        /* Zero-query edge case (especially for COSINE division-by-zero guard). */
+        float zero_q[128];
+        memset(zero_q, 0, sizeof(zero_q));
+        CHECK(nanovec_ivf_index_search(&idx, zero_q, 5U, 4U, after, &an, NULL) == NANOVEC_SUCCESS);
+        if (metric == NANOVEC_METRIC_COSINE) {
+            for (size_t r = 0U; r < an; ++r) {
+                CHECK(after[r].distance == 1.0f);
+            }
+        }
+
+        nanovec_ivf_index_destroy(&idx);
+    }
+
+    /* Global SQ8 (per_dim = false) smoke test. */
+    nanovec_ivf_index_t global_sq8;
+    CHECK(nanovec_ivf_index_init_sq8(&global_sq8, dim, NANOVEC_METRIC_L2, 16U, false) ==
+          NANOVEC_SUCCESS);
+    CHECK(nanovec_ivf_index_train(&global_sq8, vecs, N, NULL, NULL) == NANOVEC_SUCCESS);
+    CHECK(nanovec_ivf_index_add_batch(&global_sq8, vids, vecs, 512U) == NANOVEC_SUCCESS);
+    nanovec_result_t res[5];
+    size_t           rn = 0U;
+    CHECK(nanovec_ivf_index_search(&global_sq8, queries, 5U, 4U, res, &rn, NULL) ==
+          NANOVEC_SUCCESS);
+    CHECK(rn > 0U);
+    nanovec_ivf_index_destroy(&global_sq8);
+
+    free(centers);
+    free(vecs);
+    free(vids);
+    free(queries);
+}
+
 int main(void) {
     test_heap_alignment_and_modes();
     test_topk_and_minmax_equivalence();
@@ -1411,6 +1563,7 @@ int main(void) {
     test_ivf_index_posting_lists_and_crud();
     test_ivf_multiprobe_exact_and_recall();
     test_ivf_multiprobe_tombstones_large_nprobe_and_edges();
-    (void)printf("test_ivf: Phase 46-51 heap, flat & IVF multi-probe tests PASSED\n");
+    test_ivf_sq8_hybrid_recall_and_compression();
+    (void)printf("test_ivf: Phase 46-52 heap, flat & IVF (FP32+SQ8) tests PASSED\n");
     return 0;
 }

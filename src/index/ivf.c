@@ -1026,16 +1026,25 @@ static nanovec_status_t nanovec_ivf_map_insert(
     return NANOVEC_ERR_INTERNAL;
 }
 
-nanovec_status_t nanovec_ivf_index_init(
+static nanovec_status_t nanovec_ivf_index_init_internal(
     nanovec_ivf_index_t *index,
     uint16_t             dim,
     nanovec_metric_t     metric,
-    uint32_t             nlist
+    uint32_t             nlist,
+    nanovec_quant_t      quant,
+    bool                 sq8_per_dim
 ) {
     if (NANOVEC_UNLIKELY(index == NULL)) {
         return (nanovec_status_t)nanovec_set_error(
             NANOVEC_ERR_INVALID_ARG,
             "invalid ivf_index_init handle"
+        );
+    }
+    if (NANOVEC_UNLIKELY(quant != NANOVEC_QUANT_NONE && quant != NANOVEC_QUANT_SQ8)) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_UNSUPPORTED,
+            "unsupported IVF quant mode %d",
+            (int)quant
         );
     }
 
@@ -1045,8 +1054,20 @@ nanovec_status_t nanovec_ivf_index_init(
         return st;
     }
 
-    index->quant        = NANOVEC_QUANT_NONE;
-    index->stride_bytes = (uint32_t)((size_t)dim * sizeof(float));
+    index->quant = quant;
+    if (quant == NANOVEC_QUANT_SQ8) {
+        st = nanovec_sq8_init(&index->sq8, dim, sq8_per_dim);
+        if (st != NANOVEC_SUCCESS) {
+            nanovec_ivf_centroids_destroy(&index->coarse);
+            memset(index, 0, sizeof(*index));
+            return st;
+        }
+        index->stride_bytes = (metric == NANOVEC_METRIC_DOT)
+            ? (uint32_t)dim
+            : (uint32_t)dim + (uint32_t)sizeof(float);
+    } else {
+        index->stride_bytes = (uint32_t)((size_t)dim * sizeof(float));
+    }
 
     index->lists = (nanovec_posting_list_t *)nanovec_aligned_calloc(
         NANOVEC_CACHE_LINE, (size_t)nlist, sizeof(nanovec_posting_list_t)
@@ -1072,6 +1093,25 @@ nanovec_status_t nanovec_ivf_index_init(
     return NANOVEC_SUCCESS;
 }
 
+nanovec_status_t nanovec_ivf_index_init(
+    nanovec_ivf_index_t *index,
+    uint16_t             dim,
+    nanovec_metric_t     metric,
+    uint32_t             nlist
+) {
+    return nanovec_ivf_index_init_internal(index, dim, metric, nlist, NANOVEC_QUANT_NONE, false);
+}
+
+nanovec_status_t nanovec_ivf_index_init_sq8(
+    nanovec_ivf_index_t *index,
+    uint16_t             dim,
+    nanovec_metric_t     metric,
+    uint32_t             nlist,
+    bool                 per_dim
+) {
+    return nanovec_ivf_index_init_internal(index, dim, metric, nlist, NANOVEC_QUANT_SQ8, per_dim);
+}
+
 void nanovec_ivf_index_destroy(nanovec_ivf_index_t *index) {
     if (index == NULL) {
         return;
@@ -1083,6 +1123,9 @@ void nanovec_ivf_index_destroy(nanovec_ivf_index_t *index) {
         nanovec_aligned_free(index->lists);
     }
     nanovec_aligned_free(index->id_map);
+    if (index->quant == NANOVEC_QUANT_SQ8) {
+        nanovec_sq8_destroy(&index->sq8);
+    }
     nanovec_ivf_centroids_destroy(&index->coarse);
     memset(index, 0, sizeof(*index));
 }
@@ -1100,9 +1143,46 @@ nanovec_status_t nanovec_ivf_index_train(
             "invalid ivf_index_train handle"
         );
     }
-    return nanovec_ivf_centroids_train(
+    nanovec_status_t st = nanovec_ivf_centroids_train(
         &index->coarse, train_vecs, train_count, params, NULL, out_result
     );
+    if (st != NANOVEC_SUCCESS) {
+        return st;
+    }
+    if (index->quant == NANOVEC_QUANT_SQ8) {
+        st = nanovec_sq8_train(&index->sq8, train_vecs, train_count);
+        if (st != NANOVEC_SUCCESS) {
+            return st;
+        }
+    }
+    return NANOVEC_SUCCESS;
+}
+
+static nanovec_status_t nanovec_ivf_encode_sq8_entry(
+    const nanovec_ivf_index_t *index,
+    const float               *vec,
+    uint8_t                   *out_entry
+) {
+    nanovec_status_t st = nanovec_sq8_encode(&index->sq8, vec, out_entry);
+    if (st != NANOVEC_SUCCESS) {
+        return st;
+    }
+
+    if (index->coarse.metric != NANOVEC_METRIC_DOT) {
+        uint16_t     dim   = index->coarse.dim;
+        const float *min_v = index->sq8.min_val;
+        const float *sc    = index->sq8.scale;
+        double       sq    = 0.0;
+        for (uint16_t d = 0U; d < dim; ++d) {
+            double xh = (double)min_v[d] + (double)out_entry[d] * (double)sc[d];
+            sq += xh * xh;
+        }
+        float meta = (index->coarse.metric == NANOVEC_METRIC_L2)
+            ? (float)sq
+            : ((sq > 0.0) ? (float)(1.0 / sqrt(sq)) : 0.0f);
+        memcpy(out_entry + dim, &meta, sizeof(float));
+    }
+    return NANOVEC_SUCCESS;
 }
 
 nanovec_status_t nanovec_ivf_index_add(
@@ -1111,7 +1191,8 @@ nanovec_status_t nanovec_ivf_index_add(
     const float         *vec
 ) {
     if (NANOVEC_UNLIKELY(
-            index == NULL || !index->initialized || !index->coarse.trained || vec == NULL
+            index == NULL || !index->initialized || !index->coarse.trained || vec == NULL ||
+            (index->quant == NANOVEC_QUANT_SQ8 && !index->sq8.trained)
         )) {
         return (nanovec_status_t)nanovec_set_error(
             NANOVEC_ERR_INVALID_ARG,
@@ -1128,8 +1209,31 @@ nanovec_status_t nanovec_ivf_index_add(
         return NANOVEC_ERR_INTERNAL;
     }
 
+    uint8_t      stack_enc[1028];
+    uint8_t     *heap_enc = NULL;
+    const void  *payload  = vec;
+    if (index->quant == NANOVEC_QUANT_SQ8) {
+        uint8_t *enc_buf = stack_enc;
+        if (index->stride_bytes > sizeof(stack_enc)) {
+            heap_enc = (uint8_t *)nanovec_aligned_alloc(
+                NANOVEC_CACHE_LINE, nanovec_align_up((size_t)index->stride_bytes, NANOVEC_CACHE_LINE)
+            );
+            if (NANOVEC_UNLIKELY(heap_enc == NULL)) {
+                return NANOVEC_ERR_OOM;
+            }
+            enc_buf = heap_enc;
+        }
+        nanovec_status_t est = nanovec_ivf_encode_sq8_entry(index, vec, enc_buf);
+        if (est != NANOVEC_SUCCESS) {
+            nanovec_aligned_free(heap_enc);
+            return est;
+        }
+        payload = enc_buf;
+    }
+
     uint32_t         slot = 0U;
-    nanovec_status_t st   = nanovec_posting_list_append(&index->lists[cid], vid, vec, &slot);
+    nanovec_status_t st   = nanovec_posting_list_append(&index->lists[cid], vid, payload, &slot);
+    nanovec_aligned_free(heap_enc);
     if (st != NANOVEC_SUCCESS) {
         return st;
     }
@@ -1153,6 +1257,7 @@ nanovec_status_t nanovec_ivf_index_add_batch(
 ) {
     if (NANOVEC_UNLIKELY(
             index == NULL || !index->initialized || !index->coarse.trained ||
+            (index->quant == NANOVEC_QUANT_SQ8 && !index->sq8.trained) ||
             (count > 0U && (vids == NULL || vecs == NULL))
         )) {
         return (nanovec_status_t)nanovec_set_error(
@@ -1171,9 +1276,19 @@ nanovec_status_t nanovec_ivf_index_add_batch(
     uint32_t *per_cluster = (uint32_t *)nanovec_aligned_calloc(
         NANOVEC_CACHE_LINE, (size_t)index->coarse.nlist, sizeof(uint32_t)
     );
-    if (NANOVEC_UNLIKELY(cids == NULL || per_cluster == NULL)) {
+    uint8_t *enc_buf = NULL;
+    if (index->quant == NANOVEC_QUANT_SQ8) {
+        enc_buf = (uint8_t *)nanovec_aligned_alloc(
+            NANOVEC_CACHE_LINE, nanovec_align_up((size_t)index->stride_bytes, NANOVEC_CACHE_LINE)
+        );
+    }
+    if (NANOVEC_UNLIKELY(
+            cids == NULL || per_cluster == NULL ||
+            (index->quant == NANOVEC_QUANT_SQ8 && enc_buf == NULL)
+        )) {
         nanovec_aligned_free(cids);
         nanovec_aligned_free(per_cluster);
+        nanovec_aligned_free(enc_buf);
         return NANOVEC_ERR_OOM;
     }
 
@@ -1183,6 +1298,7 @@ nanovec_status_t nanovec_ivf_index_add_batch(
     if (st != NANOVEC_SUCCESS) {
         nanovec_aligned_free(cids);
         nanovec_aligned_free(per_cluster);
+        nanovec_aligned_free(enc_buf);
         return st;
     }
 
@@ -1197,12 +1313,14 @@ nanovec_status_t nanovec_ivf_index_add_batch(
         if (NANOVEC_UNLIKELY(per_cluster[c] > UINT32_MAX - index->lists[c].count)) {
             nanovec_aligned_free(cids);
             nanovec_aligned_free(per_cluster);
+            nanovec_aligned_free(enc_buf);
             return NANOVEC_ERR_FULL;
         }
         st = nanovec_posting_list_reserve(&index->lists[c], index->lists[c].count + per_cluster[c]);
         if (st != NANOVEC_SUCCESS) {
             nanovec_aligned_free(cids);
             nanovec_aligned_free(per_cluster);
+            nanovec_aligned_free(enc_buf);
             return st;
         }
     }
@@ -1218,6 +1336,7 @@ nanovec_status_t nanovec_ivf_index_add_batch(
         if (st != NANOVEC_SUCCESS) {
             nanovec_aligned_free(cids);
             nanovec_aligned_free(per_cluster);
+            nanovec_aligned_free(enc_buf);
             return st;
         }
     }
@@ -1228,9 +1347,17 @@ nanovec_status_t nanovec_ivf_index_add_batch(
             st = NANOVEC_ERR_ALREADY_EXISTS;
             break;
         }
-        uint32_t cid  = cids[i];
+        uint32_t    cid     = cids[i];
+        const void *payload = vecs + i * stride_f;
+        if (index->quant == NANOVEC_QUANT_SQ8) {
+            st = nanovec_ivf_encode_sq8_entry(index, vecs + i * stride_f, enc_buf);
+            if (st != NANOVEC_SUCCESS) {
+                break;
+            }
+            payload = enc_buf;
+        }
         uint32_t slot = 0U;
-        st = nanovec_posting_list_append(&index->lists[cid], vids[i], vecs + i * stride_f, &slot);
+        st = nanovec_posting_list_append(&index->lists[cid], vids[i], payload, &slot);
         if (st != NANOVEC_SUCCESS) {
             break;
         }
@@ -1245,6 +1372,7 @@ nanovec_status_t nanovec_ivf_index_add_batch(
 
     nanovec_aligned_free(cids);
     nanovec_aligned_free(per_cluster);
+    nanovec_aligned_free(enc_buf);
     return st;
 }
 
@@ -1304,7 +1432,16 @@ nanovec_status_t nanovec_ivf_index_get(
         *out_cluster_id = s->cluster_id;
     }
     if (out_vec != NULL) {
-        return nanovec_posting_list_get(&index->lists[s->cluster_id], s->slot, out_vec);
+        const nanovec_posting_list_t *pl = &index->lists[s->cluster_id];
+        if (index->quant == NANOVEC_QUANT_SQ8) {
+            if (nanovec_posting_list_is_deleted(pl, s->slot)) {
+                return NANOVEC_ERR_NOT_FOUND;
+            }
+            const uint8_t *code =
+                (const uint8_t *)pl->vectors + (size_t)s->slot * (size_t)pl->stride_bytes;
+            return nanovec_sq8_decode(&index->sq8, code, out_vec);
+        }
+        return nanovec_posting_list_get(pl, s->slot, out_vec);
     }
     return NANOVEC_SUCCESS;
 }
@@ -1322,8 +1459,62 @@ const nanovec_posting_list_t *nanovec_ivf_index_list(
 }
 
 /* ==========================================================================
- * Phase 51: Multi-Probe IVF Search Routing Algorithm
+ * Phase 51 & 52: Multi-Probe IVF Search Routing & IVF-SQ8 Asymmetric Scanning
  * ========================================================================== */
+
+static void nanovec_ivf_scan_sq8_list(
+    const nanovec_posting_list_t *pl,
+    const nanovec_sq8_query_t    *sq_q,
+    nanovec_metric_t              metric,
+    uint16_t                      dim,
+    float                         q_norm_sq,
+    float                         q_inv_norm,
+    nanovec_heap_t               *heap
+) {
+    const uint8_t *base   = (const uint8_t *)pl->vectors;
+    const size_t   stride = (size_t)pl->stride_bytes;
+    const uint32_t count  = pl->count;
+    const uint32_t pf     = 4U;
+
+    for (uint32_t i = 0U; i < count; ++i) {
+        if (i + pf < count) {
+            nanovec_prefetch_l1(base + (size_t)(i + pf) * stride);
+        }
+        if (nanovec_posting_list_is_deleted(pl, i)) {
+            continue;
+        }
+
+        const uint8_t *entry = base + (size_t)i * stride;
+        float          dot   = nanovec_sq8_dot_prepared(sq_q, entry);
+        float          dist;
+
+        if (metric == NANOVEC_METRIC_DOT) {
+            dist = 0.0f - dot;
+        } else if (metric == NANOVEC_METRIC_L2) {
+            float x_norm_sq = 0.0f;
+            memcpy(&x_norm_sq, entry + dim, sizeof(float));
+            dist = q_norm_sq + x_norm_sq - 2.0f * dot;
+            if (dist < 0.0f) {
+                dist = 0.0f;
+            }
+        } else {
+            float x_inv_norm = 0.0f;
+            memcpy(&x_inv_norm, entry + dim, sizeof(float));
+            if (q_inv_norm <= 0.0f || x_inv_norm <= 0.0f) {
+                dist = 1.0f;
+            } else {
+                float cos_sim = dot * q_inv_norm * x_inv_norm;
+                if (cos_sim > 1.0f) cos_sim = 1.0f;
+                if (cos_sim < -1.0f) cos_sim = -1.0f;
+                dist = 1.0f - cos_sim;
+            }
+        }
+
+        if (dist <= nanovec_heap_threshold(heap)) {
+            (void)nanovec_heap_push(heap, pl->vids[i], dist);
+        }
+    }
+}
 
 nanovec_status_t nanovec_ivf_index_search(
     const nanovec_ivf_index_t  *index,
@@ -1343,6 +1534,7 @@ nanovec_status_t nanovec_ivf_index_search(
 
     if (NANOVEC_UNLIKELY(
             index == NULL || !index->initialized || !index->coarse.trained ||
+            (index->quant == NANOVEC_QUANT_SQ8 && !index->sq8.trained) ||
             query == NULL || out_count == NULL || (top_k > 0U && out_results == NULL)
         )) {
         return (nanovec_status_t)nanovec_set_error(
@@ -1385,6 +1577,30 @@ nanovec_status_t nanovec_ivf_index_search(
         return st;
     }
 
+    /* Prepare SQ8 asymmetric query weights once before scanning probed posting lists. */
+    nanovec_sq8_query_t sq_q;
+    memset(&sq_q, 0, sizeof(sq_q));
+    float q_norm_sq  = 0.0f;
+    float q_inv_norm = 0.0f;
+    if (index->quant == NANOVEC_QUANT_SQ8) {
+        st = nanovec_sq8_prepare_query(&index->sq8, query, &sq_q);
+        if (st != NANOVEC_SUCCESS) {
+            if (heap_probes) {
+                nanovec_aligned_free(probes);
+            }
+            return st;
+        }
+        if (index->coarse.metric != NANOVEC_METRIC_DOT) {
+            double qsq = 0.0;
+            for (uint16_t d = 0U; d < index->coarse.dim; ++d) {
+                double qv = (double)query[d];
+                qsq += qv * qv;
+            }
+            q_norm_sq  = (float)qsq;
+            q_inv_norm = (qsq > 0.0) ? (float)(1.0 / sqrt(qsq)) : 0.0f;
+        }
+    }
+
     /* Step 2: Scan only posting lists of the selected clusters into a shared bounded top-K heap. */
     size_t eff_k = ((size_t)top_k < index->live_count) ? (size_t)top_k : index->live_count;
 
@@ -1396,6 +1612,9 @@ nanovec_status_t nanovec_ivf_index_search(
         st = nanovec_heap_init(&heap, eff_k, NANOVEC_HEAP_MAX);
     }
     if (st != NANOVEC_SUCCESS) {
+        if (index->quant == NANOVEC_QUANT_SQ8) {
+            nanovec_sq8_query_destroy(&sq_q);
+        }
         if (heap_probes) {
             nanovec_aligned_free(probes);
         }
@@ -1430,6 +1649,16 @@ nanovec_status_t nanovec_ivf_index_search(
             if (st != NANOVEC_SUCCESS) {
                 break;
             }
+        } else if (index->quant == NANOVEC_QUANT_SQ8) {
+            nanovec_ivf_scan_sq8_list(
+                pl,
+                &sq_q,
+                index->coarse.metric,
+                index->coarse.dim,
+                q_norm_sq,
+                q_inv_norm,
+                &heap
+            );
         } else {
             st = (nanovec_status_t)nanovec_set_error(
                 NANOVEC_ERR_UNSUPPORTED,
@@ -1450,6 +1679,9 @@ nanovec_status_t nanovec_ivf_index_search(
     }
 
     nanovec_heap_destroy(&heap);
+    if (index->quant == NANOVEC_QUANT_SQ8) {
+        nanovec_sq8_query_destroy(&sq_q);
+    }
     if (heap_probes) {
         nanovec_aligned_free(probes);
     }

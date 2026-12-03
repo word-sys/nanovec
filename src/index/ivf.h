@@ -6,6 +6,7 @@
 
 #include "core/types.h"
 #include "quant/kmeans.h"
+#include "quant/sq8.h"
 
 #define NANOVEC_IVF_DEFAULT_ITERS     25U
 #define NANOVEC_IVF_DEFAULT_TOL       1e-5f
@@ -193,6 +194,7 @@ typedef struct nanovec_ivf_id_slot {
 typedef struct nanovec_ivf_index {
     nanovec_ivf_centroids_t  coarse;
     nanovec_quant_t          quant;
+    nanovec_sq8_t            sq8;
     uint32_t                 stride_bytes;
     nanovec_posting_list_t  *lists;
     nanovec_ivf_id_slot_t   *id_map;
@@ -208,6 +210,14 @@ nanovec_status_t nanovec_ivf_index_init(
     uint16_t             dim,
     nanovec_metric_t     metric,
     uint32_t             nlist
+);
+
+nanovec_status_t nanovec_ivf_index_init_sq8(
+    nanovec_ivf_index_t *index,
+    uint16_t             dim,
+    nanovec_metric_t     metric,
+    uint32_t             nlist,
+    bool                 per_dim
 );
 
 void nanovec_ivf_index_destroy(nanovec_ivf_index_t *index);
