@@ -634,3 +634,688 @@ nanovec_status_t nanovec_ivf_centroids_overlay(
     out_c->trained       = true;
     return NANOVEC_SUCCESS;
 }
+
+/* ==========================================================================
+ * Phase 50: Dense IVF Inverted Posting List Layout & IVF Index Container
+ * ========================================================================== */
+
+#define NANOVEC_IVF_MAP_MIN_SLOTS 64U
+
+enum {
+    NANOVEC_IVF_SLOT_EMPTY     = 0,
+    NANOVEC_IVF_SLOT_OCCUPIED  = 1,
+    NANOVEC_IVF_SLOT_TOMBSTONE = 2
+};
+
+static inline uint64_t nanovec_ivf_hash_u64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+static inline void nanovec_posting_set_tombstone(uint8_t *tombstones, uint32_t slot, bool dead) {
+    uint8_t mask = (uint8_t)(1U << (slot & 7U));
+    if (dead) {
+        tombstones[slot >> 3] |= mask;
+    } else {
+        tombstones[slot >> 3] &= (uint8_t)(~mask);
+    }
+}
+
+nanovec_status_t nanovec_posting_list_init(
+    nanovec_posting_list_t *list,
+    uint32_t                stride_bytes,
+    uint32_t                initial_capacity
+) {
+    if (NANOVEC_UNLIKELY(list == NULL || stride_bytes == 0U)) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid posting_list_init args"
+        );
+    }
+
+    memset(list, 0, sizeof(*list));
+    list->stride_bytes = stride_bytes;
+    list->owns_mem     = true;
+
+    if (initial_capacity > 0U) {
+        nanovec_status_t st = nanovec_posting_list_reserve(list, initial_capacity);
+        if (st != NANOVEC_SUCCESS) {
+            memset(list, 0, sizeof(*list));
+            return st;
+        }
+    }
+    return NANOVEC_SUCCESS;
+}
+
+void nanovec_posting_list_destroy(nanovec_posting_list_t *list) {
+    if (list == NULL) {
+        return;
+    }
+    if (list->owns_mem) {
+        nanovec_aligned_free(list->vids);
+        nanovec_aligned_free(list->vectors);
+        nanovec_aligned_free(list->tombstones);
+    }
+    memset(list, 0, sizeof(*list));
+}
+
+nanovec_status_t nanovec_posting_list_reserve(
+    nanovec_posting_list_t *list,
+    uint32_t                min_capacity
+) {
+    if (NANOVEC_UNLIKELY(list == NULL || !list->owns_mem || list->stride_bytes == 0U)) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid posting_list_reserve handle"
+        );
+    }
+    if (min_capacity <= list->capacity) {
+        return NANOVEC_SUCCESS;
+    }
+
+    uint32_t new_cap = (list->capacity > 0U) ? list->capacity : NANOVEC_POSTING_MIN_CAPACITY;
+    while (new_cap < min_capacity) {
+        if (new_cap > UINT32_MAX / 2U) {
+            new_cap = min_capacity;
+            break;
+        }
+        new_cap *= 2U;
+    }
+
+    size_t cap_sz = (size_t)new_cap;
+    if (NANOVEC_UNLIKELY(
+            cap_sz > (SIZE_MAX - NANOVEC_CACHE_LINE) / (size_t)list->stride_bytes ||
+            cap_sz > (SIZE_MAX - NANOVEC_CACHE_LINE) / sizeof(uint64_t)
+        )) {
+        return NANOVEC_ERR_OOM;
+    }
+
+    size_t old_vid_bytes  = (size_t)list->count * sizeof(uint64_t);
+    size_t new_vid_bytes  = nanovec_align_up((size_t)new_cap * sizeof(uint64_t), NANOVEC_CACHE_LINE);
+    size_t old_vec_bytes  = (size_t)list->count * (size_t)list->stride_bytes;
+    size_t new_vec_bytes  = nanovec_align_up(
+        (size_t)new_cap * (size_t)list->stride_bytes, NANOVEC_CACHE_LINE
+    );
+    size_t old_tomb_bytes = ((size_t)list->count + 7U) / 8U;
+    size_t new_tomb_bytes = nanovec_align_up(((size_t)new_cap + 7U) / 8U, NANOVEC_CACHE_LINE);
+
+    uint64_t *new_vids = (uint64_t *)nanovec_aligned_realloc(
+        list->vids, old_vid_bytes, new_vid_bytes, NANOVEC_CACHE_LINE
+    );
+    if (NANOVEC_UNLIKELY(new_vids == NULL)) {
+        return NANOVEC_ERR_OOM;
+    }
+    list->vids = new_vids;
+
+    void *new_vecs = nanovec_aligned_realloc(
+        list->vectors, old_vec_bytes, new_vec_bytes, NANOVEC_CACHE_LINE
+    );
+    if (NANOVEC_UNLIKELY(new_vecs == NULL)) {
+        return NANOVEC_ERR_OOM;
+    }
+    list->vectors = new_vecs;
+
+    uint8_t *new_tombs = (uint8_t *)nanovec_aligned_realloc(
+        list->tombstones, old_tomb_bytes, new_tomb_bytes, NANOVEC_CACHE_LINE
+    );
+    if (NANOVEC_UNLIKELY(new_tombs == NULL)) {
+        return NANOVEC_ERR_OOM;
+    }
+    if (new_tomb_bytes > old_tomb_bytes) {
+        memset(new_tombs + old_tomb_bytes, 0, new_tomb_bytes - old_tomb_bytes);
+    }
+    list->tombstones = new_tombs;
+    list->capacity   = new_cap;
+    return NANOVEC_SUCCESS;
+}
+
+nanovec_status_t nanovec_posting_list_append(
+    nanovec_posting_list_t *list,
+    nanovec_vid_t           vid,
+    const void             *vec_data,
+    uint32_t               *out_slot
+) {
+    if (NANOVEC_UNLIKELY(
+            list == NULL || !list->owns_mem || list->stride_bytes == 0U || vec_data == NULL
+        )) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid posting_list_append args"
+        );
+    }
+    if (NANOVEC_UNLIKELY(list->count == UINT32_MAX)) {
+        return NANOVEC_ERR_FULL;
+    }
+
+    if (list->count >= list->capacity) {
+        nanovec_status_t st = nanovec_posting_list_reserve(list, list->count + 1U);
+        if (st != NANOVEC_SUCCESS) {
+            return st;
+        }
+    }
+
+    uint32_t slot = list->count;
+    list->vids[slot] = vid;
+    memcpy(
+        (uint8_t *)list->vectors + (size_t)slot * (size_t)list->stride_bytes,
+        vec_data,
+        (size_t)list->stride_bytes
+    );
+    nanovec_posting_set_tombstone(list->tombstones, slot, false);
+    list->count++;
+    list->live_count++;
+
+    if (out_slot != NULL) {
+        *out_slot = slot;
+    }
+    return NANOVEC_SUCCESS;
+}
+
+nanovec_status_t nanovec_posting_list_append_batch(
+    nanovec_posting_list_t *list,
+    const nanovec_vid_t    *vids,
+    const void             *vecs,
+    uint32_t                count
+) {
+    if (NANOVEC_UNLIKELY(
+            list == NULL || !list->owns_mem || list->stride_bytes == 0U ||
+            (count > 0U && (vids == NULL || vecs == NULL))
+        )) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid posting_list_append_batch args"
+        );
+    }
+    if (count == 0U) {
+        return NANOVEC_SUCCESS;
+    }
+    if (NANOVEC_UNLIKELY(count > UINT32_MAX - list->count)) {
+        return NANOVEC_ERR_FULL;
+    }
+
+    nanovec_status_t st = nanovec_posting_list_reserve(list, list->count + count);
+    if (st != NANOVEC_SUCCESS) {
+        return st;
+    }
+
+    uint32_t start = list->count;
+    memcpy(list->vids + start, vids, (size_t)count * sizeof(uint64_t));
+    memcpy(
+        (uint8_t *)list->vectors + (size_t)start * (size_t)list->stride_bytes,
+        vecs,
+        (size_t)count * (size_t)list->stride_bytes
+    );
+    for (uint32_t i = 0U; i < count; ++i) {
+        nanovec_posting_set_tombstone(list->tombstones, start + i, false);
+    }
+    list->count      += count;
+    list->live_count += count;
+    return NANOVEC_SUCCESS;
+}
+
+nanovec_status_t nanovec_posting_list_mark_deleted(
+    nanovec_posting_list_t *list,
+    uint32_t                slot
+) {
+    if (NANOVEC_UNLIKELY(list == NULL || !list->owns_mem || slot >= list->count)) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid posting_list_mark_deleted args"
+        );
+    }
+    if (!nanovec_posting_list_is_deleted(list, slot)) {
+        nanovec_posting_set_tombstone(list->tombstones, slot, true);
+        if (list->live_count > 0U) {
+            list->live_count--;
+        }
+    }
+    return NANOVEC_SUCCESS;
+}
+
+nanovec_status_t nanovec_posting_list_get(
+    const nanovec_posting_list_t *list,
+    uint32_t                      slot,
+    void                         *out_vec
+) {
+    if (NANOVEC_UNLIKELY(list == NULL || out_vec == NULL || slot >= list->count)) {
+        return NANOVEC_ERR_INVALID_ARG;
+    }
+    if (nanovec_posting_list_is_deleted(list, slot)) {
+        return NANOVEC_ERR_NOT_FOUND;
+    }
+    memcpy(
+        out_vec,
+        (const uint8_t *)list->vectors + (size_t)slot * (size_t)list->stride_bytes,
+        (size_t)list->stride_bytes
+    );
+    return NANOVEC_SUCCESS;
+}
+
+uint32_t nanovec_posting_list_compact(nanovec_posting_list_t *list) {
+    if (NANOVEC_UNLIKELY(list == NULL || !list->owns_mem || list->count == list->live_count)) {
+        return 0U;
+    }
+
+    uint32_t old_count = list->count;
+    uint32_t write_idx = 0U;
+    uint8_t *vecs      = (uint8_t *)list->vectors;
+    size_t   stride    = (size_t)list->stride_bytes;
+
+    for (uint32_t i = 0U; i < old_count; ++i) {
+        if (nanovec_posting_list_is_deleted(list, i)) {
+            continue;
+        }
+        if (write_idx != i) {
+            list->vids[write_idx] = list->vids[i];
+            memcpy(vecs + (size_t)write_idx * stride, vecs + (size_t)i * stride, stride);
+        }
+        write_idx++;
+    }
+
+    if (list->tombstones != NULL && list->capacity > 0U) {
+        size_t tomb_bytes = ((size_t)list->capacity + 7U) / 8U;
+        memset(list->tombstones, 0, tomb_bytes);
+    }
+    list->count      = write_idx;
+    list->live_count = write_idx;
+    return old_count - write_idx;
+}
+
+/* ---- IVF Index ID Directory (VID -> cluster_id, slot) ---- */
+
+static nanovec_ivf_id_slot_t *nanovec_ivf_map_find(
+    const nanovec_ivf_index_t *index,
+    nanovec_vid_t              vid
+) {
+    if (index->id_map == NULL || index->id_map_cap == 0U) {
+        return NULL;
+    }
+    size_t mask = index->id_map_cap - 1U;
+    size_t pos  = (size_t)nanovec_ivf_hash_u64(vid) & mask;
+    for (size_t step = 0U; step < index->id_map_cap; ++step) {
+        nanovec_ivf_id_slot_t *s = &index->id_map[pos];
+        if (s->state == NANOVEC_IVF_SLOT_EMPTY) {
+            return NULL;
+        }
+        if (s->state == NANOVEC_IVF_SLOT_OCCUPIED && s->vid == vid) {
+            return s;
+        }
+        pos = (pos + 1U) & mask;
+    }
+    return NULL;
+}
+
+static nanovec_status_t nanovec_ivf_map_rehash(nanovec_ivf_index_t *index, size_t min_cap) {
+    size_t cap = NANOVEC_IVF_MAP_MIN_SLOTS;
+    while (cap < min_cap && cap <= SIZE_MAX / 2U) {
+        cap *= 2U;
+    }
+    nanovec_ivf_id_slot_t *next = (nanovec_ivf_id_slot_t *)nanovec_aligned_calloc(
+        NANOVEC_CACHE_LINE, cap, sizeof(nanovec_ivf_id_slot_t)
+    );
+    if (NANOVEC_UNLIKELY(next == NULL)) {
+        return NANOVEC_ERR_OOM;
+    }
+
+    size_t mask = cap - 1U;
+    for (size_t i = 0U; i < index->id_map_cap; ++i) {
+        const nanovec_ivf_id_slot_t *src = &index->id_map[i];
+        if (src->state != NANOVEC_IVF_SLOT_OCCUPIED) {
+            continue;
+        }
+        size_t pos = (size_t)nanovec_ivf_hash_u64(src->vid) & mask;
+        while (next[pos].state == NANOVEC_IVF_SLOT_OCCUPIED) {
+            pos = (pos + 1U) & mask;
+        }
+        next[pos] = *src;
+    }
+
+    nanovec_aligned_free(index->id_map);
+    index->id_map            = next;
+    index->id_map_cap        = cap;
+    index->id_map_tombstones = 0U;
+    return NANOVEC_SUCCESS;
+}
+
+static nanovec_status_t nanovec_ivf_map_insert(
+    nanovec_ivf_index_t *index,
+    nanovec_vid_t        vid,
+    uint32_t             cluster_id,
+    uint32_t             slot
+) {
+    size_t used = index->live_count + index->id_map_tombstones;
+    if ((used + 1U) * 10U >= index->id_map_cap * 7U) {
+        size_t target = ((index->live_count + 1U) * 2U >= index->id_map_cap)
+            ? (index->id_map_cap * 2U)
+            : index->id_map_cap;
+        nanovec_status_t st = nanovec_ivf_map_rehash(index, target);
+        if (st != NANOVEC_SUCCESS) {
+            return st;
+        }
+    }
+
+    size_t                 mask       = index->id_map_cap - 1U;
+    size_t                 pos        = (size_t)nanovec_ivf_hash_u64(vid) & mask;
+    nanovec_ivf_id_slot_t *first_tomb = NULL;
+
+    for (size_t step = 0U; step < index->id_map_cap; ++step) {
+        nanovec_ivf_id_slot_t *s = &index->id_map[pos];
+        if (s->state == NANOVEC_IVF_SLOT_EMPTY) {
+            nanovec_ivf_id_slot_t *dst = (first_tomb != NULL) ? first_tomb : s;
+            if (dst->state == NANOVEC_IVF_SLOT_TOMBSTONE) {
+                index->id_map_tombstones--;
+            }
+            dst->vid        = vid;
+            dst->cluster_id = cluster_id;
+            dst->slot       = slot;
+            dst->state      = NANOVEC_IVF_SLOT_OCCUPIED;
+            return NANOVEC_SUCCESS;
+        }
+        if (s->state == NANOVEC_IVF_SLOT_TOMBSTONE) {
+            if (first_tomb == NULL) {
+                first_tomb = s;
+            }
+        } else if (s->vid == vid) {
+            return NANOVEC_ERR_ALREADY_EXISTS;
+        }
+        pos = (pos + 1U) & mask;
+    }
+    return NANOVEC_ERR_INTERNAL;
+}
+
+nanovec_status_t nanovec_ivf_index_init(
+    nanovec_ivf_index_t *index,
+    uint16_t             dim,
+    nanovec_metric_t     metric,
+    uint32_t             nlist
+) {
+    if (NANOVEC_UNLIKELY(index == NULL)) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid ivf_index_init handle"
+        );
+    }
+
+    memset(index, 0, sizeof(*index));
+    nanovec_status_t st = nanovec_ivf_centroids_init(&index->coarse, dim, metric, nlist);
+    if (st != NANOVEC_SUCCESS) {
+        return st;
+    }
+
+    index->quant        = NANOVEC_QUANT_NONE;
+    index->stride_bytes = (uint32_t)((size_t)dim * sizeof(float));
+
+    index->lists = (nanovec_posting_list_t *)nanovec_aligned_calloc(
+        NANOVEC_CACHE_LINE, (size_t)nlist, sizeof(nanovec_posting_list_t)
+    );
+    index->id_map = (nanovec_ivf_id_slot_t *)nanovec_aligned_calloc(
+        NANOVEC_CACHE_LINE, NANOVEC_IVF_MAP_MIN_SLOTS, sizeof(nanovec_ivf_id_slot_t)
+    );
+    if (NANOVEC_UNLIKELY(index->lists == NULL || index->id_map == NULL)) {
+        nanovec_ivf_index_destroy(index);
+        return NANOVEC_ERR_OOM;
+    }
+
+    for (uint32_t c = 0U; c < nlist; ++c) {
+        st = nanovec_posting_list_init(&index->lists[c], index->stride_bytes, 0U);
+        if (st != NANOVEC_SUCCESS) {
+            nanovec_ivf_index_destroy(index);
+            return st;
+        }
+    }
+
+    index->id_map_cap  = NANOVEC_IVF_MAP_MIN_SLOTS;
+    index->initialized = true;
+    return NANOVEC_SUCCESS;
+}
+
+void nanovec_ivf_index_destroy(nanovec_ivf_index_t *index) {
+    if (index == NULL) {
+        return;
+    }
+    if (index->lists != NULL) {
+        for (uint32_t c = 0U; c < index->coarse.nlist; ++c) {
+            nanovec_posting_list_destroy(&index->lists[c]);
+        }
+        nanovec_aligned_free(index->lists);
+    }
+    nanovec_aligned_free(index->id_map);
+    nanovec_ivf_centroids_destroy(&index->coarse);
+    memset(index, 0, sizeof(*index));
+}
+
+nanovec_status_t nanovec_ivf_index_train(
+    nanovec_ivf_index_t              *index,
+    const float                      *train_vecs,
+    size_t                            train_count,
+    const nanovec_ivf_train_params_t *params,
+    nanovec_kmeans_result_t          *out_result
+) {
+    if (NANOVEC_UNLIKELY(index == NULL || !index->initialized)) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid ivf_index_train handle"
+        );
+    }
+    return nanovec_ivf_centroids_train(
+        &index->coarse, train_vecs, train_count, params, NULL, out_result
+    );
+}
+
+nanovec_status_t nanovec_ivf_index_add(
+    nanovec_ivf_index_t *index,
+    nanovec_vid_t        vid,
+    const float         *vec
+) {
+    if (NANOVEC_UNLIKELY(
+            index == NULL || !index->initialized || !index->coarse.trained || vec == NULL
+        )) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid ivf_index_add args (index must be trained)"
+        );
+    }
+
+    if (nanovec_ivf_map_find(index, vid) != NULL) {
+        return NANOVEC_ERR_ALREADY_EXISTS;
+    }
+
+    uint32_t cid = nanovec_ivf_centroids_assign_one(&index->coarse, vec, NULL);
+    if (NANOVEC_UNLIKELY(cid >= index->coarse.nlist)) {
+        return NANOVEC_ERR_INTERNAL;
+    }
+
+    uint32_t         slot = 0U;
+    nanovec_status_t st   = nanovec_posting_list_append(&index->lists[cid], vid, vec, &slot);
+    if (st != NANOVEC_SUCCESS) {
+        return st;
+    }
+
+    st = nanovec_ivf_map_insert(index, vid, cid, slot);
+    if (st != NANOVEC_SUCCESS) {
+        (void)nanovec_posting_list_mark_deleted(&index->lists[cid], slot);
+        return st;
+    }
+
+    index->total_count++;
+    index->live_count++;
+    return NANOVEC_SUCCESS;
+}
+
+nanovec_status_t nanovec_ivf_index_add_batch(
+    nanovec_ivf_index_t *index,
+    const nanovec_vid_t *vids,
+    const float         *vecs,
+    size_t               count
+) {
+    if (NANOVEC_UNLIKELY(
+            index == NULL || !index->initialized || !index->coarse.trained ||
+            (count > 0U && (vids == NULL || vecs == NULL))
+        )) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid ivf_index_add_batch args"
+        );
+    }
+    if (count == 0U) {
+        return NANOVEC_SUCCESS;
+    }
+
+    uint32_t *cids = (uint32_t *)nanovec_aligned_alloc(
+        NANOVEC_CACHE_LINE,
+        nanovec_align_up(count * sizeof(uint32_t), NANOVEC_CACHE_LINE)
+    );
+    uint32_t *per_cluster = (uint32_t *)nanovec_aligned_calloc(
+        NANOVEC_CACHE_LINE, (size_t)index->coarse.nlist, sizeof(uint32_t)
+    );
+    if (NANOVEC_UNLIKELY(cids == NULL || per_cluster == NULL)) {
+        nanovec_aligned_free(cids);
+        nanovec_aligned_free(per_cluster);
+        return NANOVEC_ERR_OOM;
+    }
+
+    nanovec_status_t st = nanovec_ivf_centroids_assign_batch(
+        &index->coarse, vecs, count, cids, NULL
+    );
+    if (st != NANOVEC_SUCCESS) {
+        nanovec_aligned_free(cids);
+        nanovec_aligned_free(per_cluster);
+        return st;
+    }
+
+    /* Tally per-cluster additions and pre-reserve each target posting list once. */
+    for (size_t i = 0U; i < count; ++i) {
+        per_cluster[cids[i]]++;
+    }
+    for (uint32_t c = 0U; c < index->coarse.nlist; ++c) {
+        if (per_cluster[c] == 0U) {
+            continue;
+        }
+        if (NANOVEC_UNLIKELY(per_cluster[c] > UINT32_MAX - index->lists[c].count)) {
+            nanovec_aligned_free(cids);
+            nanovec_aligned_free(per_cluster);
+            return NANOVEC_ERR_FULL;
+        }
+        st = nanovec_posting_list_reserve(&index->lists[c], index->lists[c].count + per_cluster[c]);
+        if (st != NANOVEC_SUCCESS) {
+            nanovec_aligned_free(cids);
+            nanovec_aligned_free(per_cluster);
+            return st;
+        }
+    }
+
+    /* Pre-size ID directory so batch inserts avoid repeated rehashes. */
+    size_t projected = index->live_count + index->id_map_tombstones + count;
+    if (projected * 10U >= index->id_map_cap * 7U) {
+        size_t target = (index->live_count + count) * 2U;
+        if (target < NANOVEC_IVF_MAP_MIN_SLOTS) {
+            target = NANOVEC_IVF_MAP_MIN_SLOTS;
+        }
+        st = nanovec_ivf_map_rehash(index, target);
+        if (st != NANOVEC_SUCCESS) {
+            nanovec_aligned_free(cids);
+            nanovec_aligned_free(per_cluster);
+            return st;
+        }
+    }
+
+    const size_t stride_f = (size_t)index->coarse.dim;
+    for (size_t i = 0U; i < count; ++i) {
+        if (nanovec_ivf_map_find(index, vids[i]) != NULL) {
+            st = NANOVEC_ERR_ALREADY_EXISTS;
+            break;
+        }
+        uint32_t cid  = cids[i];
+        uint32_t slot = 0U;
+        st = nanovec_posting_list_append(&index->lists[cid], vids[i], vecs + i * stride_f, &slot);
+        if (st != NANOVEC_SUCCESS) {
+            break;
+        }
+        st = nanovec_ivf_map_insert(index, vids[i], cid, slot);
+        if (st != NANOVEC_SUCCESS) {
+            (void)nanovec_posting_list_mark_deleted(&index->lists[cid], slot);
+            break;
+        }
+        index->total_count++;
+        index->live_count++;
+    }
+
+    nanovec_aligned_free(cids);
+    nanovec_aligned_free(per_cluster);
+    return st;
+}
+
+nanovec_status_t nanovec_ivf_index_remove(
+    nanovec_ivf_index_t *index,
+    nanovec_vid_t        vid
+) {
+    if (NANOVEC_UNLIKELY(index == NULL || !index->initialized)) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid ivf_index_remove handle"
+        );
+    }
+
+    nanovec_ivf_id_slot_t *s = nanovec_ivf_map_find(index, vid);
+    if (s == NULL) {
+        return NANOVEC_ERR_NOT_FOUND;
+    }
+
+    nanovec_status_t st = nanovec_posting_list_mark_deleted(&index->lists[s->cluster_id], s->slot);
+    if (st != NANOVEC_SUCCESS) {
+        return st;
+    }
+
+    s->state = NANOVEC_IVF_SLOT_TOMBSTONE;
+    index->live_count--;
+    index->id_map_tombstones++;
+    return NANOVEC_SUCCESS;
+}
+
+bool nanovec_ivf_index_contains(
+    const nanovec_ivf_index_t *index,
+    nanovec_vid_t              vid
+) {
+    if (NANOVEC_UNLIKELY(index == NULL || !index->initialized)) {
+        return false;
+    }
+    return nanovec_ivf_map_find(index, vid) != NULL;
+}
+
+nanovec_status_t nanovec_ivf_index_get(
+    const nanovec_ivf_index_t *index,
+    nanovec_vid_t              vid,
+    float                     *out_vec,
+    uint32_t                  *out_cluster_id
+) {
+    if (NANOVEC_UNLIKELY(index == NULL || !index->initialized)) {
+        return NANOVEC_ERR_INVALID_ARG;
+    }
+
+    const nanovec_ivf_id_slot_t *s = nanovec_ivf_map_find(index, vid);
+    if (s == NULL) {
+        return NANOVEC_ERR_NOT_FOUND;
+    }
+
+    if (out_cluster_id != NULL) {
+        *out_cluster_id = s->cluster_id;
+    }
+    if (out_vec != NULL) {
+        return nanovec_posting_list_get(&index->lists[s->cluster_id], s->slot, out_vec);
+    }
+    return NANOVEC_SUCCESS;
+}
+
+const nanovec_posting_list_t *nanovec_ivf_index_list(
+    const nanovec_ivf_index_t *index,
+    uint32_t                   cluster_id
+) {
+    if (NANOVEC_UNLIKELY(
+            index == NULL || !index->initialized || cluster_id >= index->coarse.nlist
+        )) {
+        return NULL;
+    }
+    return &index->lists[cluster_id];
+}

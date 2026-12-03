@@ -994,6 +994,171 @@ static void test_ivf_centroids_route_and_serialize(void) {
     free(query);
 }
 
+static void test_posting_list_layout_and_ops(void) {
+    /* 1. Lazy init allocates nothing until first append/reserve. */
+    nanovec_posting_list_t list;
+    CHECK(nanovec_posting_list_init(&list, 16U * sizeof(float), 0U) == NANOVEC_SUCCESS);
+    CHECK(list.count == 0U && list.live_count == 0U && list.capacity == 0U);
+    CHECK(list.vids == NULL && list.vectors == NULL && list.tombstones == NULL);
+
+    float vec[16];
+    for (uint32_t i = 0U; i < 40U; ++i) {
+        for (uint32_t d = 0U; d < 16U; ++d) {
+            vec[d] = (float)(i * 16U + d);
+        }
+        uint32_t slot = UINT32_MAX;
+        CHECK(nanovec_posting_list_append(&list, 1000ULL + (uint64_t)i, vec, &slot) ==
+              NANOVEC_SUCCESS);
+        CHECK(slot == i);
+    }
+    CHECK(list.count == 40U && list.live_count == 40U && list.capacity >= 40U);
+    CHECK(((uintptr_t)list.vids & 63U) == 0U);
+    CHECK(((uintptr_t)list.vectors & 63U) == 0U);
+    CHECK(((uintptr_t)list.tombstones & 63U) == 0U);
+
+    /* Bulk batch append on top of existing entries. */
+    uint64_t batch_vids[25];
+    float    batch_vecs[25 * 16];
+    for (uint32_t i = 0U; i < 25U; ++i) {
+        batch_vids[i] = 2000ULL + (uint64_t)i;
+        for (uint32_t d = 0U; d < 16U; ++d) {
+            batch_vecs[i * 16U + d] = (float)((40U + i) * 16U + d);
+        }
+    }
+    CHECK(nanovec_posting_list_append_batch(&list, batch_vids, batch_vecs, 25U) == NANOVEC_SUCCESS);
+    CHECK(list.count == 65U && list.live_count == 65U);
+    CHECK(((uintptr_t)list.vids & 63U) == 0U);
+    CHECK(((uintptr_t)list.vectors & 63U) == 0U);
+
+    /* Mark deleted (including idempotent double-delete) and verify get / is_deleted. */
+    for (uint32_t s = 0U; s < 65U; s += 3U) {
+        CHECK(nanovec_posting_list_mark_deleted(&list, s) == NANOVEC_SUCCESS);
+    }
+    CHECK(nanovec_posting_list_mark_deleted(&list, 0U) == NANOVEC_SUCCESS); /* Idempotent */
+    CHECK(list.live_count == 65U - 22U);
+    CHECK(nanovec_posting_list_is_deleted(&list, 0U));
+    CHECK(!nanovec_posting_list_is_deleted(&list, 1U));
+    float fetched[16];
+    CHECK(nanovec_posting_list_get(&list, 0U, fetched) == NANOVEC_ERR_NOT_FOUND);
+    CHECK(nanovec_posting_list_get(&list, 1U, fetched) == NANOVEC_SUCCESS);
+    CHECK(fetched[0] == 16.0f && fetched[15] == 31.0f);
+
+    /* Compact preserves relative order and clears tombstones. */
+    uint32_t reclaimed = nanovec_posting_list_compact(&list);
+    CHECK(reclaimed == 22U);
+    CHECK(list.count == 43U && list.live_count == 43U);
+    CHECK(list.vids[0] == 1001ULL);
+    CHECK(list.vids[1] == 1002ULL);
+    CHECK(list.vids[2] == 1004ULL);
+    for (uint32_t s = 0U; s < list.count; ++s) {
+        CHECK(!nanovec_posting_list_is_deleted(&list, s));
+    }
+
+    /* Post-compaction append works cleanly. */
+    CHECK(nanovec_posting_list_append(&list, 9999ULL, vec, NULL) == NANOVEC_SUCCESS);
+    CHECK(list.count == 44U && list.live_count == 44U && list.vids[43] == 9999ULL);
+    nanovec_posting_list_destroy(&list);
+
+    /* 2. Stride-agnostic test (e.g. 24-byte PQ/SQ8 codes). */
+    nanovec_posting_list_t pq_list;
+    CHECK(nanovec_posting_list_init(&pq_list, 24U, 8U) == NANOVEC_SUCCESS);
+    uint8_t code[24];
+    for (uint32_t i = 0U; i < 20U; ++i) {
+        memset(code, (int)(i + 1U), sizeof(code));
+        CHECK(nanovec_posting_list_append(&pq_list, (uint64_t)i, code, NULL) == NANOVEC_SUCCESS);
+    }
+    uint8_t out_code[24];
+    CHECK(nanovec_posting_list_get(&pq_list, 19U, out_code) == NANOVEC_SUCCESS);
+    CHECK(out_code[0] == 20U && out_code[23] == 20U);
+    nanovec_posting_list_destroy(&pq_list);
+}
+
+static void test_ivf_index_posting_lists_and_crud(void) {
+    const uint16_t dim   = 32U;
+    const uint32_t nlist = 16U;
+    const size_t   N     = 1024U;
+
+    nanovec_ivf_index_t idx;
+    CHECK(nanovec_ivf_index_init(&idx, dim, NANOVEC_METRIC_L2, nlist) == NANOVEC_SUCCESS);
+    CHECK(idx.initialized && !idx.coarse.trained);
+
+    float    *vecs = (float *)malloc(N * (size_t)dim * sizeof(float));
+    uint64_t *vids = (uint64_t *)malloc(N * sizeof(uint64_t));
+    CHECK(vecs != NULL && vids != NULL);
+
+    uint64_t rng = 0x50504956464C4953ULL;
+    for (size_t i = 0U; i < N; ++i) {
+        vids[i] = 10000ULL + (uint64_t)i * 5ULL;
+        uint32_t grp = (uint32_t)(i % nlist);
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t noise = (int32_t)(rng_next(&rng) % 201ULL) - 100;
+            vecs[i * dim + d] = (float)noise * 0.01f + ((d == grp) ? 8.0f : 0.0f);
+        }
+    }
+
+    /* Adding before training must fail. */
+    CHECK(nanovec_ivf_index_add(&idx, vids[0], vecs) == NANOVEC_ERR_INVALID_ARG);
+
+    /* Train coarse quantizer, then bulk-add first 900 and single-add last 124. */
+    CHECK(nanovec_ivf_index_train(&idx, vecs, N, NULL, NULL) == NANOVEC_SUCCESS);
+    CHECK(idx.coarse.trained);
+    CHECK(nanovec_ivf_index_add_batch(&idx, vids, vecs, 900U) == NANOVEC_SUCCESS);
+    for (size_t i = 900U; i < N; ++i) {
+        CHECK(nanovec_ivf_index_add(&idx, vids[i], vecs + i * dim) == NANOVEC_SUCCESS);
+    }
+    CHECK(idx.total_count == N && idx.live_count == N);
+    CHECK(nanovec_ivf_index_add(&idx, vids[0], vecs) == NANOVEC_ERR_ALREADY_EXISTS);
+
+    /* Verify posting list totals, alignment, and Voronoi cluster consistency. */
+    size_t sum_count = 0U;
+    size_t sum_live  = 0U;
+    for (uint32_t c = 0U; c < nlist; ++c) {
+        const nanovec_posting_list_t *pl = nanovec_ivf_index_list(&idx, c);
+        CHECK(pl != NULL);
+        if (pl->capacity > 0U) {
+            CHECK(((uintptr_t)pl->vids & 63U) == 0U);
+            CHECK(((uintptr_t)pl->vectors & 63U) == 0U);
+            CHECK(((uintptr_t)pl->tombstones & 63U) == 0U);
+        }
+        sum_count += pl->count;
+        sum_live  += pl->live_count;
+    }
+    CHECK(sum_count == N && sum_live == N);
+    CHECK(nanovec_ivf_index_list(&idx, nlist) == NULL);
+
+    /* Spot-check get() returns exact stored vector and nearest Voronoi cluster. */
+    float fetched[32];
+    for (size_t i = 0U; i < N; i += 17U) {
+        uint32_t cid = UINT32_MAX;
+        CHECK(nanovec_ivf_index_contains(&idx, vids[i]));
+        CHECK(nanovec_ivf_index_get(&idx, vids[i], fetched, &cid) == NANOVEC_SUCCESS);
+        CHECK(cid == nanovec_ivf_centroids_assign_one(&idx.coarse, vecs + i * dim, NULL));
+        CHECK(memcmp(fetched, vecs + i * dim, (size_t)dim * sizeof(float)) == 0);
+    }
+
+    /* Delete 300 vectors, verify tombstoning and re-insertion with updated vector. */
+    for (size_t i = 0U; i < 300U; ++i) {
+        CHECK(nanovec_ivf_index_remove(&idx, vids[i]) == NANOVEC_SUCCESS);
+    }
+    CHECK(nanovec_ivf_index_remove(&idx, vids[0]) == NANOVEC_ERR_NOT_FOUND);
+    CHECK(!nanovec_ivf_index_contains(&idx, vids[0]));
+    CHECK(nanovec_ivf_index_get(&idx, vids[0], fetched, NULL) == NANOVEC_ERR_NOT_FOUND);
+    CHECK(idx.live_count == N - 300U && idx.total_count == N);
+
+    /* Re-insert deleted ID with a different vector (moves to another cluster). */
+    CHECK(nanovec_ivf_index_add(&idx, vids[0], vecs + 500U * dim) == NANOVEC_SUCCESS);
+    CHECK(nanovec_ivf_index_contains(&idx, vids[0]));
+    CHECK(idx.live_count == N - 299U && idx.total_count == N + 1U);
+    uint32_t new_cid = UINT32_MAX;
+    CHECK(nanovec_ivf_index_get(&idx, vids[0], fetched, &new_cid) == NANOVEC_SUCCESS);
+    CHECK(memcmp(fetched, vecs + 500U * dim, (size_t)dim * sizeof(float)) == 0);
+    CHECK(new_cid == nanovec_ivf_centroids_assign_one(&idx.coarse, vecs + 500U * dim, NULL));
+
+    nanovec_ivf_index_destroy(&idx);
+    free(vecs);
+    free(vids);
+}
+
 int main(void) {
     test_heap_alignment_and_modes();
     test_topk_and_minmax_equivalence();
@@ -1006,6 +1171,8 @@ int main(void) {
     test_flat_index_mt_tombstones_and_edge_cases();
     test_ivf_centroids_train_and_voronoi();
     test_ivf_centroids_route_and_serialize();
-    (void)printf("test_ivf: Phase 46-49 heap, flat (ST+MT) & IVF centroid tests PASSED\n");
+    test_posting_list_layout_and_ops();
+    test_ivf_index_posting_lists_and_crud();
+    (void)printf("test_ivf: Phase 46-50 heap, flat & IVF posting-list tests PASSED\n");
     return 0;
 }

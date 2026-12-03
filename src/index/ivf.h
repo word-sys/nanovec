@@ -115,4 +115,144 @@ nanovec_status_t nanovec_ivf_centroids_overlay(
     nanovec_ivf_centroids_t *out_c
 );
 
+/* --------------------------------------------------------------------------
+ * Phase 50: Dense IVF Inverted Posting List Layout & IVF Index Container
+ * -------------------------------------------------------------------------- */
+
+#define NANOVEC_POSTING_MIN_CAPACITY 16U
+
+typedef struct nanovec_posting_list {
+    uint32_t  count;        /* Total slots used (including tombstoned) */
+    uint32_t  live_count;   /* Active non-tombstoned entries */
+    uint32_t  capacity;     /* Allocated slot capacity */
+    uint32_t  stride_bytes; /* Bytes per stored vector or quantized code */
+    uint64_t *vids;         /* 64B-aligned contiguous array [capacity] */
+    void     *vectors;      /* 64B-aligned contiguous payload [capacity * stride_bytes] */
+    uint8_t  *tombstones;   /* 64B-aligned bitset [(capacity + 7) / 8] */
+    bool      owns_mem;     /* False when overlaid on mmap'd buffer */
+} nanovec_posting_list_t;
+
+static inline bool nanovec_posting_list_is_deleted(
+    const nanovec_posting_list_t *list,
+    uint32_t                      slot
+) {
+    if (list == NULL || list->tombstones == NULL || slot >= list->count) {
+        return false;
+    }
+    return ((list->tombstones[slot >> 3] >> (slot & 7U)) & 1U) != 0U;
+}
+
+nanovec_status_t nanovec_posting_list_init(
+    nanovec_posting_list_t *list,
+    uint32_t                stride_bytes,
+    uint32_t                initial_capacity
+);
+
+void nanovec_posting_list_destroy(nanovec_posting_list_t *list);
+
+nanovec_status_t nanovec_posting_list_reserve(
+    nanovec_posting_list_t *list,
+    uint32_t                min_capacity
+);
+
+nanovec_status_t nanovec_posting_list_append(
+    nanovec_posting_list_t *list,
+    nanovec_vid_t           vid,
+    const void             *vec_data,
+    uint32_t               *out_slot
+);
+
+nanovec_status_t nanovec_posting_list_append_batch(
+    nanovec_posting_list_t *list,
+    const nanovec_vid_t    *vids,
+    const void             *vecs,
+    uint32_t                count
+);
+
+nanovec_status_t nanovec_posting_list_mark_deleted(
+    nanovec_posting_list_t *list,
+    uint32_t                slot
+);
+
+nanovec_status_t nanovec_posting_list_get(
+    const nanovec_posting_list_t *list,
+    uint32_t                      slot,
+    void                         *out_vec
+);
+
+uint32_t nanovec_posting_list_compact(nanovec_posting_list_t *list);
+
+typedef struct nanovec_ivf_id_slot {
+    uint64_t vid;
+    uint32_t cluster_id;
+    uint32_t slot;
+    uint8_t  state;
+    uint8_t  _pad[7];
+} nanovec_ivf_id_slot_t;
+
+typedef struct nanovec_ivf_index {
+    nanovec_ivf_centroids_t  coarse;
+    nanovec_quant_t          quant;
+    uint32_t                 stride_bytes;
+    nanovec_posting_list_t  *lists;
+    nanovec_ivf_id_slot_t   *id_map;
+    size_t                   id_map_cap;
+    size_t                   id_map_tombstones;
+    size_t                   total_count;
+    size_t                   live_count;
+    bool                     initialized;
+} nanovec_ivf_index_t;
+
+nanovec_status_t nanovec_ivf_index_init(
+    nanovec_ivf_index_t *index,
+    uint16_t             dim,
+    nanovec_metric_t     metric,
+    uint32_t             nlist
+);
+
+void nanovec_ivf_index_destroy(nanovec_ivf_index_t *index);
+
+nanovec_status_t nanovec_ivf_index_train(
+    nanovec_ivf_index_t              *index,
+    const float                      *train_vecs,
+    size_t                            train_count,
+    const nanovec_ivf_train_params_t *params,
+    nanovec_kmeans_result_t          *out_result
+);
+
+nanovec_status_t nanovec_ivf_index_add(
+    nanovec_ivf_index_t *index,
+    nanovec_vid_t        vid,
+    const float         *vec
+);
+
+nanovec_status_t nanovec_ivf_index_add_batch(
+    nanovec_ivf_index_t *index,
+    const nanovec_vid_t *vids,
+    const float         *vecs,
+    size_t               count
+);
+
+nanovec_status_t nanovec_ivf_index_remove(
+    nanovec_ivf_index_t *index,
+    nanovec_vid_t        vid
+);
+
+bool nanovec_ivf_index_contains(
+    const nanovec_ivf_index_t *index,
+    nanovec_vid_t              vid
+);
+
+nanovec_status_t nanovec_ivf_index_get(
+    const nanovec_ivf_index_t *index,
+    nanovec_vid_t              vid,
+    float                     *out_vec,
+    uint32_t                  *out_cluster_id
+);
+
+const nanovec_posting_list_t *nanovec_ivf_index_list(
+    const nanovec_ivf_index_t *index,
+    uint32_t                   cluster_id
+);
+
 #endif /* NANOVEC_INDEX_IVF_H */
