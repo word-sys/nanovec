@@ -219,4 +219,35 @@ void nanovec_hnsw_layout_stats(
     nanovec_hnsw_layout_stats_t *out_stats
 );
 
+/* Phase 59: Distance Helpers & Greedy Single-Path Upper-Layer Routing */
+float nanovec_hnsw_node_dist(
+    const nanovec_hnsw_t *hnsw,
+    const void           *query,
+    uint32_t              node_id
+);
+
+float nanovec_hnsw_pair_dist(
+    const nanovec_hnsw_t *hnsw,
+    uint32_t              a_id,
+    uint32_t              b_id
+);
+
+uint32_t nanovec_hnsw_greedy_layer(
+    const nanovec_hnsw_t *hnsw,
+    const void           *query,
+    uint32_t              entry_id,
+    uint16_t              level,
+    float                *io_best_dist,
+    uint32_t             *out_hops
+);
+
+nanovec_status_t nanovec_hnsw_greedy_descend(
+    const nanovec_hnsw_t *hnsw,
+    const void           *query,
+    uint16_t              target_level,
+    uint32_t             *out_entry_id,
+    float                *out_entry_dist,
+    uint32_t             *out_total_hops
+);
+
 #endif /* NANOVEC_INDEX_HNSW_H */

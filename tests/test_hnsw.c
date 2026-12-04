@@ -269,11 +269,134 @@ static void test_hnsw_cache_node_layout_and_pool(void) {
     nanovec_hnsw_destroy(&h);
 }
 
+static void test_hnsw_greedy_upper_routing(void) {
+    /*
+     * Build a deterministic 256-node skip-list manifold across layers 0..4:
+     *   Layer l contains nodes i where (i % 4^l) == 0, linked sequentially on layer l.
+     *   Entry point is node 0 (level 4).
+     */
+    const uint32_t N   = 256U;
+    const uint16_t dim = 16U;
+
+    nanovec_hnsw_params_t p = nanovec_hnsw_params_default();
+    p.m      = 4U;
+    p.m_max0 = 8U;
+
+    nanovec_hnsw_t h;
+    CHECK(nanovec_hnsw_init(&h, dim, NANOVEC_METRIC_L2, N, &p) == NANOVEC_SUCCESS);
+
+    /* Empty graph check. */
+    float q[16];
+    memset(q, 0, sizeof(q));
+    uint32_t ep   = NANOVEC_HNSW_INVALID_NODE;
+    float    dist = 0.0f;
+    uint32_t hops = 0U;
+    CHECK(nanovec_hnsw_greedy_descend(&h, q, 1U, &ep, &dist, &hops) == NANOVEC_ERR_NOT_FOUND);
+
+    float vec[16];
+    memset(vec, 0, sizeof(vec));
+    for (uint32_t i = 0U; i < N; ++i) {
+        vec[0] = (float)i;
+        uint16_t lvl = 0U;
+        if (i == 0U) {
+            lvl = 4U;
+        } else if ((i % 64U) == 0U) {
+            lvl = 3U;
+        } else if ((i % 16U) == 0U) {
+            lvl = 2U;
+        } else if ((i % 4U) == 0U) {
+            lvl = 1U;
+        }
+        CHECK(nanovec_hnsw_register_node(&h, (uint64_t)i, vec, lvl, NULL) == NANOVEC_SUCCESS);
+    }
+    CHECK(h.entry_point == 0U && h.max_level == 4);
+
+    /* Link consecutive nodes on each layer l = 0..3 (stride 1, 4, 16, 64). */
+    for (uint16_t l = 0U; l <= 3U; ++l) {
+        uint32_t stride = 1U << (2U * l);
+        for (uint32_t i = 0U; i + stride < N; i += stride) {
+            CHECK(nanovec_hnsw_link_add_bidir(&h, i, i + stride, l) == NANOVEC_SUCCESS);
+        }
+    }
+    CHECK(nanovec_hnsw_verify_topology(&h) == NANOVEC_SUCCESS);
+
+    /* Query multiple positions along the manifold; verify exact Layer-1 & Layer-0 routing. */
+    const uint32_t targets[7] = {0U, 17U, 63U, 128U, 199U, 241U, 255U};
+    for (size_t ti = 0U; ti < 7U; ++ti) {
+        uint32_t target = targets[ti];
+        q[0] = (float)target;
+
+        /* Descend layers 4 -> 3 -> 2 -> 1 (stops at Layer 1 ready for Layer 0 beam search). */
+        CHECK(nanovec_hnsw_greedy_descend(&h, q, 1U, &ep, &dist, &hops) == NANOVEC_SUCCESS);
+        uint32_t expected_l1 = ((target + 2U) / 4U) * 4U;
+        if (expected_l1 >= N) {
+            expected_l1 = N - 4U; /* 252 */
+        }
+        /* For exact midpoint (e.g. target=18), either 16 or 20 is equidistant; targets above are exact. */
+        CHECK(ep == expected_l1);
+        CHECK(hops <= 12U); /* O(log N) hops instead of linear 255! */
+
+        /* Descend all the way to Layer 0 -> lands on exact target node with distance 0. */
+        CHECK(nanovec_hnsw_greedy_descend(&h, q, 0U, &ep, &dist, &hops) == NANOVEC_SUCCESS);
+        CHECK(ep == target && fabsf(dist) < 1e-6f);
+        CHECK(hops <= 15U);
+    }
+
+    /* Pairwise distance helper check. */
+    CHECK(fabsf(nanovec_hnsw_pair_dist(&h, 10U, 15U) - 25.0f) < 1e-5f);
+    nanovec_hnsw_destroy(&h);
+
+    /* Plateau / equal-distance graph must terminate cleanly in 0 hops (no infinite loop). */
+    CHECK(nanovec_hnsw_init(&h, dim, NANOVEC_METRIC_L2, 8U, &p) == NANOVEC_SUCCESS);
+    memset(vec, 0, sizeof(vec));
+    vec[0] = 1.0f;
+    for (uint32_t i = 0U; i < 6U; ++i) {
+        CHECK(nanovec_hnsw_register_node(&h, (uint64_t)i, vec, (i < 3U) ? 1U : 0U, NULL) ==
+              NANOVEC_SUCCESS);
+    }
+    CHECK(nanovec_hnsw_link_add_bidir(&h, 0U, 1U, 1U) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_link_add_bidir(&h, 1U, 2U, 1U) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_link_add_bidir(&h, 2U, 0U, 1U) == NANOVEC_SUCCESS);
+    q[0] = 5.0f;
+    CHECK(nanovec_hnsw_greedy_descend(&h, q, 1U, &ep, &dist, &hops) == NANOVEC_SUCCESS);
+    CHECK(ep == 0U && hops == 0U && fabsf(dist - 16.0f) < 1e-5f);
+    nanovec_hnsw_destroy(&h);
+
+    /* Level-0-only graph: target_level=1 performs 0 hops and returns entry_point. */
+    CHECK(nanovec_hnsw_init(&h, dim, NANOVEC_METRIC_L2, 8U, &p) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_register_node(&h, 42ULL, vec, 0U, NULL) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_greedy_descend(&h, q, 1U, &ep, &dist, &hops) == NANOVEC_SUCCESS);
+    CHECK(ep == 0U && hops == 0U);
+    nanovec_hnsw_destroy(&h);
+
+    /* Hamming metric greedy routing smoke test. */
+    CHECK(nanovec_hnsw_init(&h, 128U, NANOVEC_METRIC_HAMMING, 8U, &p) == NANOVEC_SUCCESS);
+    uint64_t b0[2] = {0x0000000000000000ULL, 0x0000000000000000ULL};
+    uint64_t b1[2] = {0x00000000FFFFFFFFULL, 0x0000000000000000ULL};
+    uint64_t b2[2] = {0xFFFFFFFFFFFFFFFFULL, 0x0000000000000000ULL};
+    uint64_t bq[2] = {0xFFFFFFFFFFFFFFFFULL, 0x0000000000000001ULL};
+    CHECK(nanovec_hnsw_register_node(&h, 1ULL, b0, 1U, NULL) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_register_node(&h, 2ULL, b1, 1U, NULL) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_register_node(&h, 3ULL, b2, 1U, NULL) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_link_add_bidir(&h, 0U, 1U, 1U) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_link_add_bidir(&h, 1U, 2U, 1U) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_greedy_descend(&h, bq, 1U, &ep, &dist, &hops) == NANOVEC_SUCCESS);
+    CHECK(ep == 2U && dist == 1.0f && hops == 2U);
+
+    /* Invalid-arg checks. */
+    CHECK(nanovec_hnsw_greedy_descend(NULL, bq, 1U, &ep, NULL, NULL) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_hnsw_greedy_descend(&h, NULL, 1U, &ep, NULL, NULL) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_hnsw_greedy_descend(&h, bq, NANOVEC_HNSW_MAX_LEVELS, &ep, NULL, NULL) ==
+          NANOVEC_ERR_INVALID_ARG);
+    nanovec_hnsw_destroy(&h);
+}
+
 int main(void) {
     test_hnsw_init_and_params();
     test_hnsw_skiplist_topology_and_links();
     test_hnsw_exponential_level_generator();
     test_hnsw_cache_node_layout_and_pool();
-    (void)printf("test_hnsw: Phase 56-58 HNSW topology, levels & cache layout tests PASSED\n");
+    test_hnsw_greedy_upper_routing();
+    (void)printf("test_hnsw: Phase 56-59 HNSW topology, levels, layout & greedy routing PASSED\n");
     return 0;
 }
