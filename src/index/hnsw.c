@@ -313,6 +313,12 @@ nanovec_status_t nanovec_hnsw_init(
         return NANOVEC_ERR_OOM;
     }
 
+    if (pthread_mutex_init(&hnsw->global_lock, NULL) != 0) {
+        nanovec_hnsw_destroy(hnsw);
+        return NANOVEC_ERR_INTERNAL;
+    }
+    hnsw->lock_initialized = true;
+
     hnsw->capacity    = cap;
     hnsw->id_map_cap  = map_cap;
     hnsw->initialized = true;
@@ -322,6 +328,10 @@ nanovec_status_t nanovec_hnsw_init(
 void nanovec_hnsw_destroy(nanovec_hnsw_t *hnsw) {
     if (hnsw == NULL) {
         return;
+    }
+    if (hnsw->lock_initialized) {
+        (void)pthread_mutex_destroy(&hnsw->global_lock);
+        hnsw->lock_initialized = false;
     }
     if (hnsw->owns_mem) {
         nanovec_hnsw_pool_destroy(hnsw);
@@ -447,12 +457,14 @@ uint16_t nanovec_hnsw_random_level(nanovec_hnsw_t *hnsw) {
     return nanovec_hnsw_level_from_u64(hnsw->m_l, r);
 }
 
-nanovec_status_t nanovec_hnsw_register_node(
+nanovec_status_t nanovec_hnsw_register_node_deferred(
     nanovec_hnsw_t *hnsw,
     nanovec_vid_t   vid,
     const void     *vec,
     uint16_t        level,
-    uint32_t       *out_node_id
+    uint32_t       *out_node_id,
+    uint32_t       *out_old_ep,
+    int32_t        *out_old_max_level
 ) {
     if (NANOVEC_UNLIKELY(
             hnsw == NULL || !hnsw->initialized || !hnsw->owns_mem || vec == NULL ||
@@ -460,20 +472,25 @@ nanovec_status_t nanovec_hnsw_register_node(
         )) {
         return (nanovec_status_t)nanovec_set_error(
             NANOVEC_ERR_INVALID_ARG,
-            "invalid hnsw_register_node args"
+            "invalid hnsw_register_node_deferred args"
         );
     }
 
+    (void)pthread_mutex_lock(&hnsw->global_lock);
+
     if (nanovec_hnsw_map_find(hnsw, vid) != NULL) {
+        (void)pthread_mutex_unlock(&hnsw->global_lock);
         return NANOVEC_ERR_ALREADY_EXISTS;
     }
     if (NANOVEC_UNLIKELY(hnsw->node_count >= UINT32_MAX - 1U)) {
+        (void)pthread_mutex_unlock(&hnsw->global_lock);
         return NANOVEC_ERR_FULL;
     }
 
     if (hnsw->node_count >= hnsw->capacity) {
         nanovec_status_t st = nanovec_hnsw_reserve(hnsw, hnsw->node_count + 1U);
         if (st != NANOVEC_SUCCESS) {
+            (void)pthread_mutex_unlock(&hnsw->global_lock);
             return st;
         }
     }
@@ -482,6 +499,7 @@ nanovec_status_t nanovec_hnsw_register_node(
     size_t               node_bytes = 0U;
     nanovec_hnsw_node_t *node       = nanovec_hnsw_node_alloc(hnsw, vid, level, &node_bytes);
     if (NANOVEC_UNLIKELY(node == NULL)) {
+        (void)pthread_mutex_unlock(&hnsw->global_lock);
         return NANOVEC_ERR_OOM;
     }
 
@@ -491,22 +509,73 @@ nanovec_status_t nanovec_hnsw_register_node(
             hnsw->node_chunks->used -= node_bytes;
             hnsw->total_node_bytes  -= node_bytes;
         }
+        (void)pthread_mutex_unlock(&hnsw->global_lock);
         return st;
     }
 
+    uint32_t old_ep        = hnsw->entry_point;
+    int32_t  old_max_level = hnsw->max_level;
+
     memcpy(hnsw->vectors + (size_t)nid * hnsw->vec_stride_bytes, vec, hnsw->vec_stride_bytes);
-    hnsw->nodes[nid] = node;
     nanovec_hnsw_set_tombstone(hnsw->tombstones, nid, false);
 
-    hnsw->node_count++;
-    hnsw->live_count++;
+    /* Publish node pointer & incremented node_count with release semantics. */
+    __atomic_store_n(&hnsw->nodes[nid], node, __ATOMIC_RELEASE);
+    __atomic_store_n(&hnsw->node_count, nid + 1U, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&hnsw->live_count, 1U, __ATOMIC_RELEASE);
     for (uint16_t l = 0U; l <= level; ++l) {
         hnsw->layer_counts[l]++;
     }
 
-    if (hnsw->entry_point == NANOVEC_HNSW_INVALID_NODE || (int32_t)level > hnsw->max_level) {
-        hnsw->entry_point = nid;
-        hnsw->max_level   = (int32_t)level;
+    /*
+     * Only initialize entry_point immediately for the very first node.
+     * Higher-level promotions happen AFTER the new node is linked into the graph
+     * so concurrent searchers never start from an isolated node.
+     */
+    if (old_ep == NANOVEC_HNSW_INVALID_NODE) {
+        __atomic_store_n(&hnsw->entry_point, nid, __ATOMIC_RELEASE);
+        __atomic_store_n(&hnsw->max_level, (int32_t)level, __ATOMIC_RELEASE);
+    }
+
+    (void)pthread_mutex_unlock(&hnsw->global_lock);
+
+    if (out_node_id != NULL) {
+        *out_node_id = nid;
+    }
+    if (out_old_ep != NULL) {
+        *out_old_ep = old_ep;
+    }
+    if (out_old_max_level != NULL) {
+        *out_old_max_level = old_max_level;
+    }
+    return NANOVEC_SUCCESS;
+}
+
+nanovec_status_t nanovec_hnsw_register_node(
+    nanovec_hnsw_t *hnsw,
+    nanovec_vid_t   vid,
+    const void     *vec,
+    uint16_t        level,
+    uint32_t       *out_node_id
+) {
+    uint32_t nid           = NANOVEC_HNSW_INVALID_NODE;
+    uint32_t old_ep        = NANOVEC_HNSW_INVALID_NODE;
+    int32_t  old_max_level = -1;
+
+    nanovec_status_t st = nanovec_hnsw_register_node_deferred(
+        hnsw, vid, vec, level, &nid, &old_ep, &old_max_level
+    );
+    if (st != NANOVEC_SUCCESS) {
+        return st;
+    }
+
+    if (old_ep != NANOVEC_HNSW_INVALID_NODE && (int32_t)level > old_max_level) {
+        (void)pthread_mutex_lock(&hnsw->global_lock);
+        if ((int32_t)level > hnsw->max_level) {
+            __atomic_store_n(&hnsw->entry_point, nid, __ATOMIC_RELEASE);
+            __atomic_store_n(&hnsw->max_level, (int32_t)level, __ATOMIC_RELEASE);
+        }
+        (void)pthread_mutex_unlock(&hnsw->global_lock);
     }
 
     if (out_node_id != NULL) {

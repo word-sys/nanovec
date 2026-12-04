@@ -622,6 +622,146 @@ static void test_hnsw_heuristic_neighbor_diversity(void) {
     nanovec_hnsw_destroy(&h);
 }
 
+static uint64_t hnsw_test_rng(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *s = x;
+    return x * 0x2545F4914F6CDD1DULL;
+}
+
+static size_t hnsw_count_hits(
+    const nanovec_result_t *got,
+    size_t                  got_n,
+    const nanovec_result_t *truth,
+    size_t                  truth_n
+) {
+    size_t hits = 0U;
+    for (size_t i = 0U; i < got_n; ++i) {
+        for (size_t j = 0U; j < truth_n; ++j) {
+            if (got[i].id == truth[j].id) {
+                hits++;
+                break;
+            }
+        }
+    }
+    return hits;
+}
+
+static void test_hnsw_build_st_and_concurrent_mt(void) {
+    const uint16_t dim = 32U;
+    const size_t   N   = 1200U;
+    const size_t   Q   = 30U;
+    const uint32_t K   = 10U;
+
+    float    *vecs    = (float *)malloc(N * (size_t)dim * sizeof(float));
+    uint64_t *vids    = (uint64_t *)malloc(N * sizeof(uint64_t));
+    float    *queries = (float *)malloc(Q * (size_t)dim * sizeof(float));
+    CHECK(vecs != NULL && vids != NULL && queries != NULL);
+
+    uint64_t rng = 0x6262484E5357424CULL;
+    for (size_t i = 0U; i < N; ++i) {
+        vids[i] = 10000ULL + (uint64_t)i * 3ULL;
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t raw = (int32_t)(hnsw_test_rng(&rng) % 2001ULL) - 1000;
+            vecs[i * dim + d] = (float)raw * 0.005f;
+        }
+    }
+    for (size_t q = 0U; q < Q; ++q) {
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t raw = (int32_t)(hnsw_test_rng(&rng) % 2001ULL) - 1000;
+            queries[q * dim + d] = (float)raw * 0.005f;
+        }
+    }
+
+    /* 1. Single-threaded HNSW build across L2 & COSINE. */
+    const nanovec_metric_t metrics[2] = {NANOVEC_METRIC_L2, NANOVEC_METRIC_COSINE};
+    for (size_t mi = 0U; mi < 2U; ++mi) {
+        nanovec_hnsw_params_t p = nanovec_hnsw_params_default();
+        p.m               = 16U;
+        p.m_max0          = 32U;
+        p.ef_construction = 100U;
+        p.ef_search       = 64U;
+        p.seed            = 0x6200ULL + (uint64_t)mi;
+
+        nanovec_hnsw_t h;
+        CHECK(nanovec_hnsw_init(&h, dim, metrics[mi], 64U, &p) == NANOVEC_SUCCESS);
+
+        for (size_t i = 0U; i < N; ++i) {
+            CHECK(nanovec_hnsw_insert(&h, vids[i], vecs + i * dim) == NANOVEC_SUCCESS);
+        }
+        CHECK(nanovec_hnsw_insert(&h, vids[0], vecs) == NANOVEC_ERR_ALREADY_EXISTS);
+        CHECK(h.node_count == N && h.live_count == N);
+        CHECK(nanovec_hnsw_verify_topology(&h) == NANOVEC_SUCCESS);
+
+        /* All per-node seq_locks must be even (unlocked) after build. */
+        for (uint32_t i = 0U; i < h.node_count; ++i) {
+            CHECK((h.nodes[i]->seq_lock & 1U) == 0U);
+        }
+
+        size_t hits = 0U;
+        for (size_t q = 0U; q < Q; ++q) {
+            nanovec_result_t truth[10], got[10];
+            size_t           tn = 0U, gn = 0U;
+            CHECK(nanovec_flat_search(
+                      queries + q * dim, vecs, vids, N, dim, metrics[mi], K, truth, &tn
+                  ) == NANOVEC_SUCCESS);
+            CHECK(nanovec_hnsw_search(&h, queries + q * dim, K, 64U, got, &gn, NULL) ==
+                  NANOVEC_SUCCESS);
+            CHECK(tn == K && gn == K);
+            hits += hnsw_count_hits(got, gn, truth, tn);
+        }
+        double recall = (double)hits / (double)(Q * K);
+        CHECK(recall >= 0.95);
+        nanovec_hnsw_destroy(&h);
+    }
+
+    /* 2. Concurrent multi-threaded HNSW build (4 threads) on N=1200 vectors. */
+    nanovec_hnsw_params_t mp = nanovec_hnsw_params_default();
+    mp.m               = 16U;
+    mp.m_max0          = 32U;
+    mp.ef_construction = 100U;
+    mp.ef_search       = 64U;
+    mp.seed            = 0x624D54ULL;
+
+    nanovec_hnsw_t hmt;
+    CHECK(nanovec_hnsw_init(&hmt, dim, NANOVEC_METRIC_L2, 16U, &mp) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_insert_batch_mt(&hmt, vids, vecs, N, 4U) == NANOVEC_SUCCESS);
+    CHECK(hmt.node_count == N && hmt.live_count == N);
+    CHECK(nanovec_hnsw_verify_topology(&hmt) == NANOVEC_SUCCESS);
+
+    for (size_t i = 0U; i < N; ++i) {
+        CHECK(nanovec_hnsw_contains(&hmt, vids[i]));
+        CHECK((hmt.nodes[i]->seq_lock & 1U) == 0U);
+    }
+
+    size_t mt_hits = 0U;
+    for (size_t q = 0U; q < Q; ++q) {
+        nanovec_result_t truth[10], got[10];
+        size_t           tn = 0U, gn = 0U;
+        CHECK(nanovec_flat_search(
+                  queries + q * dim, vecs, vids, N, dim, NANOVEC_METRIC_L2, K, truth, &tn
+              ) == NANOVEC_SUCCESS);
+        CHECK(nanovec_hnsw_search(&hmt, queries + q * dim, K, 64U, got, &gn, NULL) ==
+              NANOVEC_SUCCESS);
+        CHECK(tn == K && gn == K);
+        mt_hits += hnsw_count_hits(got, gn, truth, tn);
+    }
+    double mt_recall = (double)mt_hits / (double)(Q * K);
+    CHECK(mt_recall >= 0.95);
+
+    (void)printf(
+        "  [HNSW-Build MT-4T] N=%zu dim=%u M=%u | Recall@%u=%.1f%% | max_level=%d\n",
+        N, dim, mp.m, K, mt_recall * 100.0, hmt.max_level
+    );
+
+    nanovec_hnsw_destroy(&hmt);
+    free(vecs);
+    free(vids);
+    free(queries);
+}
+
 int main(void) {
     test_hnsw_init_and_params();
     test_hnsw_skiplist_topology_and_links();
@@ -630,6 +770,7 @@ int main(void) {
     test_hnsw_greedy_upper_routing();
     test_hnsw_layer0_beam_search();
     test_hnsw_heuristic_neighbor_diversity();
-    (void)printf("test_hnsw: Phase 56-61 HNSW topology, search & heuristic selection PASSED\n");
+    test_hnsw_build_st_and_concurrent_mt();
+    (void)printf("test_hnsw: Phase 56-62 HNSW topology, search & concurrent build PASSED\n");
     return 0;
 }

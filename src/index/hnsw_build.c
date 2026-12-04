@@ -3,9 +3,12 @@
 
 #include "index/hnsw.h"
 #include "core/alloc.h"
+#include "core/cpu.h"
 #include "core/error.h"
 #include "math/distance.h"
 
+#include <float.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -148,6 +151,340 @@ nanovec_status_t nanovec_hnsw_select_neighbors_heuristic(
     if (heap_alloc) {
         nanovec_aligned_free(work);
         nanovec_aligned_free(discarded);
+    }
+    return NANOVEC_SUCCESS;
+}
+
+/* ==========================================================================
+ * Phase 62: Concurrent-Safe Bidirectional Edge Insertion & Multi-Thread Build
+ * ========================================================================== */
+
+static void nanovec_hnsw_set_neighbors_locked(
+    nanovec_hnsw_node_t *node,
+    uint16_t             level,
+    const uint32_t      *selected,
+    uint16_t             sel_count
+) {
+    uint32_t *dst = node->neighbors + node->offsets[level];
+    nanovec_hnsw_node_lock(node);
+    for (uint16_t i = 0U; i < sel_count; ++i) {
+        __atomic_store_n(&dst[i], selected[i], __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&node->counts[level], (uint8_t)sel_count, __ATOMIC_RELAXED);
+    nanovec_hnsw_node_unlock(node);
+}
+
+static void nanovec_hnsw_add_reverse_edge_safe(
+    nanovec_hnsw_t *hnsw,
+    uint32_t        nbr_id,
+    uint32_t        new_id,
+    uint16_t        level
+) {
+    nanovec_hnsw_node_t *r = __atomic_load_n(&hnsw->nodes[nbr_id], __ATOMIC_ACQUIRE);
+    if (NANOVEC_UNLIKELY(r == NULL || level > r->level)) {
+        return;
+    }
+
+    uint16_t  limit = nanovec_hnsw_max_degree(hnsw, level);
+    uint32_t *dst   = r->neighbors + r->offsets[level];
+
+    nanovec_hnsw_node_lock(r);
+
+    uint16_t deg = (uint16_t)r->counts[level];
+    for (uint16_t i = 0U; i < deg; ++i) {
+        if (dst[i] == new_id) {
+            nanovec_hnsw_node_unlock(r);
+            return; /* Already connected */
+        }
+    }
+
+    if (deg < limit) {
+        __atomic_store_n(&dst[deg], new_id, __ATOMIC_RELAXED);
+        __atomic_store_n(&r->counts[level], (uint8_t)(deg + 1U), __ATOMIC_RELAXED);
+        nanovec_hnsw_node_unlock(r);
+        return;
+    }
+
+    /* Degree saturated: replace farthest neighbor if new_id is strictly closer. */
+    float    d_new     = nanovec_hnsw_pair_dist(hnsw, nbr_id, new_id);
+    float    worst_d   = d_new;
+    uint16_t worst_idx = limit;
+
+    for (uint16_t i = 0U; i < deg; ++i) {
+        float d = nanovec_hnsw_pair_dist(hnsw, nbr_id, dst[i]);
+        if (d > worst_d) {
+            worst_d   = d;
+            worst_idx = i;
+        }
+    }
+    if (worst_idx < deg) {
+        __atomic_store_n(&dst[worst_idx], new_id, __ATOMIC_RELAXED);
+    }
+
+    nanovec_hnsw_node_unlock(r);
+}
+
+nanovec_status_t nanovec_hnsw_insert(
+    nanovec_hnsw_t *hnsw,
+    nanovec_vid_t   vid,
+    const void     *vec
+) {
+    if (NANOVEC_UNLIKELY(
+            hnsw == NULL || !hnsw->initialized || !hnsw->owns_mem || vec == NULL
+        )) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid hnsw_insert args"
+        );
+    }
+
+    nanovec_math_init();
+
+    uint16_t new_level     = nanovec_hnsw_random_level(hnsw);
+    uint32_t new_id        = NANOVEC_HNSW_INVALID_NODE;
+    uint32_t old_ep        = NANOVEC_HNSW_INVALID_NODE;
+    int32_t  old_max_level = -1;
+
+    nanovec_status_t st = nanovec_hnsw_register_node_deferred(
+        hnsw, vid, vec, new_level, &new_id, &old_ep, &old_max_level
+    );
+    if (st != NANOVEC_SUCCESS) {
+        return st;
+    }
+
+    /* First node in the graph needs no edges. */
+    if (old_ep == NANOVEC_HNSW_INVALID_NODE) {
+        return NANOVEC_SUCCESS;
+    }
+
+    /* Phase 1: Greedy single-path descent from old_max_level down to new_level + 1. */
+    uint32_t curr      = old_ep;
+    float    curr_dist = nanovec_hnsw_node_dist(hnsw, vec, curr);
+
+    for (int32_t l = old_max_level; l > (int32_t)new_level; --l) {
+        uint32_t next = nanovec_hnsw_greedy_layer(
+            hnsw, vec, curr, (uint16_t)l, &curr_dist, NULL
+        );
+        if (next != NANOVEC_HNSW_INVALID_NODE) {
+            curr = next;
+        }
+    }
+
+    /* Phase 2: Beam search + heuristic selection + lock-guarded bidirectional linking. */
+    uint32_t ef_c = hnsw->ef_construction;
+    nanovec_hnsw_candidate_t  stack_cands[NANOVEC_HNSW_HEURISTIC_STACK_CAP];
+    nanovec_hnsw_candidate_t *cands      = stack_cands;
+    bool                      heap_cands = false;
+    if (ef_c > NANOVEC_HNSW_HEURISTIC_STACK_CAP) {
+        cands = (nanovec_hnsw_candidate_t *)nanovec_aligned_alloc(
+            NANOVEC_CACHE_LINE,
+            nanovec_align_up((size_t)ef_c * sizeof(nanovec_hnsw_candidate_t), NANOVEC_CACHE_LINE)
+        );
+        if (NANOVEC_UNLIKELY(cands == NULL)) {
+            return NANOVEC_ERR_OOM;
+        }
+        heap_cands = true;
+    }
+
+    uint32_t selected[256];
+    int32_t  top_l = ((int32_t)new_level < old_max_level) ? (int32_t)new_level : old_max_level;
+
+    for (int32_t l = top_l; l >= 0; --l) {
+        size_t cand_n = 0U;
+        st = nanovec_hnsw_search_layer(
+            hnsw, vec, curr, curr_dist, (uint16_t)l, ef_c, false,
+            cands, (size_t)ef_c, &cand_n, NULL, NULL
+        );
+        if (st != NANOVEC_SUCCESS) {
+            break;
+        }
+
+        if (cand_n > 0U) {
+            curr      = cands[0].node_id;
+            curr_dist = cands[0].distance;
+        }
+
+        uint16_t max_deg = nanovec_hnsw_max_degree(hnsw, (uint16_t)l);
+        uint16_t sel_n   = 0U;
+        st = nanovec_hnsw_select_neighbors_heuristic(
+            hnsw, new_id, cands, cand_n, max_deg, true, selected, &sel_n
+        );
+        if (st != NANOVEC_SUCCESS) {
+            break;
+        }
+
+        /* Step A: Write new_id's neighbor list under its own seq_lock. */
+        nanovec_hnsw_node_t *new_node = __atomic_load_n(&hnsw->nodes[new_id], __ATOMIC_ACQUIRE);
+        nanovec_hnsw_set_neighbors_locked(new_node, (uint16_t)l, selected, sel_n);
+
+        /* Step B: Connect each selected neighbor back to new_id one lock at a time (deadlock-free). */
+        for (uint16_t i = 0U; i < sel_n; ++i) {
+            nanovec_hnsw_add_reverse_edge_safe(hnsw, selected[i], new_id, (uint16_t)l);
+        }
+    }
+
+    if (heap_cands) {
+        nanovec_aligned_free(cands);
+    }
+
+    /* Phase 3: Promote global entry_point only AFTER new_id is linked on all its layers. */
+    if (st == NANOVEC_SUCCESS && (int32_t)new_level > old_max_level) {
+        (void)pthread_mutex_lock(&hnsw->global_lock);
+        if ((int32_t)new_level > hnsw->max_level) {
+            __atomic_store_n(&hnsw->entry_point, new_id, __ATOMIC_RELEASE);
+            __atomic_store_n(&hnsw->max_level, (int32_t)new_level, __ATOMIC_RELEASE);
+        }
+        (void)pthread_mutex_unlock(&hnsw->global_lock);
+    }
+
+    return st;
+}
+
+typedef struct nanovec_hnsw_build_worker {
+    nanovec_hnsw_t      *hnsw;
+    const nanovec_vid_t *vids;
+    const uint8_t       *vecs;
+    size_t               start;
+    size_t               count;
+    pthread_t            thread;
+    nanovec_status_t     status;
+    bool                 spawned;
+} nanovec_hnsw_build_worker_t;
+
+static void nanovec_hnsw_build_worker_run(nanovec_hnsw_build_worker_t *w) {
+    const size_t stride = w->hnsw->vec_stride_bytes;
+    for (size_t i = 0U; i < w->count; ++i) {
+        size_t           idx = w->start + i;
+        nanovec_status_t st  = nanovec_hnsw_insert(
+            w->hnsw, w->vids[idx], w->vecs + idx * stride
+        );
+        if (st != NANOVEC_SUCCESS) {
+            w->status = st;
+            return;
+        }
+    }
+    w->status = NANOVEC_SUCCESS;
+}
+
+static void *nanovec_hnsw_build_worker_main(void *arg) {
+    nanovec_hnsw_build_worker_run((nanovec_hnsw_build_worker_t *)arg);
+    return NULL;
+}
+
+nanovec_status_t nanovec_hnsw_insert_batch_mt(
+    nanovec_hnsw_t      *hnsw,
+    const nanovec_vid_t *vids,
+    const void          *vecs,
+    size_t               count,
+    uint32_t             num_threads
+) {
+    if (NANOVEC_UNLIKELY(
+            hnsw == NULL || !hnsw->initialized || !hnsw->owns_mem ||
+            (count > 0U && (vids == NULL || vecs == NULL))
+        )) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid hnsw_insert_batch_mt args"
+        );
+    }
+    if (count == 0U) {
+        return NANOVEC_SUCCESS;
+    }
+    if (NANOVEC_UNLIKELY(count > (size_t)(UINT32_MAX - 1U - hnsw->node_count))) {
+        return NANOVEC_ERR_FULL;
+    }
+
+    /* Pre-reserve so vectors/nodes/tombstones arrays never reallocate during parallel inserts. */
+    nanovec_status_t st = nanovec_hnsw_reserve(hnsw, hnsw->node_count + (uint32_t)count);
+    if (st != NANOVEC_SUCCESS) {
+        return st;
+    }
+
+    uint32_t nt = num_threads;
+    if (nt == 0U) {
+        nt = nanovec_cpu_logical_cores();
+    }
+    if (nt == 0U) {
+        nt = 1U;
+    }
+    if ((size_t)nt > count) {
+        nt = (uint32_t)count;
+    }
+    if (nt > 64U) {
+        nt = 64U;
+    }
+
+    /* Seed the first node single-threaded so entry_point is established before worker fan-out. */
+    size_t start_idx = 0U;
+    if (hnsw->node_count == 0U) {
+        st = nanovec_hnsw_insert(hnsw, vids[0], vecs);
+        if (st != NANOVEC_SUCCESS) {
+            return st;
+        }
+        start_idx = 1U;
+    }
+
+    size_t rem_count = count - start_idx;
+    if (rem_count == 0U) {
+        return NANOVEC_SUCCESS;
+    }
+    if (nt <= 1U || rem_count < 2U) {
+        const uint8_t *base   = (const uint8_t *)vecs;
+        const size_t   stride = hnsw->vec_stride_bytes;
+        for (size_t i = start_idx; i < count; ++i) {
+            st = nanovec_hnsw_insert(hnsw, vids[i], base + i * stride);
+            if (st != NANOVEC_SUCCESS) {
+                return st;
+            }
+        }
+        return NANOVEC_SUCCESS;
+    }
+    if ((size_t)nt > rem_count) {
+        nt = (uint32_t)rem_count;
+    }
+
+    nanovec_hnsw_build_worker_t workers[64];
+    memset(workers, 0, (size_t)nt * sizeof(workers[0]));
+
+    size_t base_slice = rem_count / (size_t)nt;
+    size_t extra      = rem_count % (size_t)nt;
+    size_t offset     = start_idx;
+
+    for (uint32_t t = 0U; t < nt; ++t) {
+        size_t slice       = base_slice + ((t < extra) ? 1U : 0U);
+        workers[t].hnsw    = hnsw;
+        workers[t].vids    = vids;
+        workers[t].vecs    = (const uint8_t *)vecs;
+        workers[t].start   = offset;
+        workers[t].count   = slice;
+        workers[t].status  = NANOVEC_SUCCESS;
+        workers[t].spawned = false;
+        offset += slice;
+    }
+
+    for (uint32_t t = 1U; t < nt; ++t) {
+        if (pthread_create(&workers[t].thread, NULL, nanovec_hnsw_build_worker_main, &workers[t]) == 0) {
+            workers[t].spawned = true;
+        }
+    }
+
+    nanovec_hnsw_build_worker_run(&workers[0]);
+
+    for (uint32_t t = 1U; t < nt; ++t) {
+        if (!workers[t].spawned) {
+            nanovec_hnsw_build_worker_run(&workers[t]);
+        }
+    }
+    for (uint32_t t = 1U; t < nt; ++t) {
+        if (workers[t].spawned) {
+            (void)pthread_join(workers[t].thread, NULL);
+        }
+    }
+
+    for (uint32_t t = 0U; t < nt; ++t) {
+        if (workers[t].status != NANOVEC_SUCCESS) {
+            return workers[t].status;
+        }
     }
     return NANOVEC_SUCCESS;
 }

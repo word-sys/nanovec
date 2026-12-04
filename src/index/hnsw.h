@@ -6,6 +6,8 @@
 
 #include "core/types.h"
 
+#include <pthread.h>
+
 #define NANOVEC_HNSW_MAX_LEVELS           16U
 #define NANOVEC_HNSW_DEFAULT_M            16U
 #define NANOVEC_HNSW_DEFAULT_EF_CONSTRUCT 200U
@@ -105,6 +107,8 @@ typedef struct nanovec_hnsw {
     size_t                     id_map_tombstones;
 
     void                   *flat_graph_buf;
+    pthread_mutex_t         global_lock;
+    bool                    lock_initialized;
     bool                    owns_mem;
     bool                    initialized;
 } nanovec_hnsw_t;
@@ -151,6 +155,69 @@ static inline const uint32_t *nanovec_hnsw_node_neighbors(
         *out_count = node->counts[level];
     }
     return node->neighbors + node->offsets[level];
+}
+
+static inline void nanovec_hnsw_cpu_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+/* Per-node writer spinlock encoded in bit 0 of seq_lock (even=unlocked, odd=locked). */
+static inline void nanovec_hnsw_node_lock(nanovec_hnsw_node_t *node) {
+    for (;;) {
+        uint32_t seq = __atomic_load_n(&node->seq_lock, __ATOMIC_RELAXED);
+        if ((seq & 1U) == 0U) {
+            if (__atomic_compare_exchange_n(
+                    &node->seq_lock, &seq, seq + 1U,
+                    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED
+                )) {
+                return;
+            }
+        }
+        nanovec_hnsw_cpu_relax();
+    }
+}
+
+static inline void nanovec_hnsw_node_unlock(nanovec_hnsw_node_t *node) {
+    uint32_t seq = __atomic_load_n(&node->seq_lock, __ATOMIC_RELAXED);
+    __atomic_store_n(&node->seq_lock, seq + 1U, __ATOMIC_RELEASE);
+}
+
+/* Lock-free atomic seqlock snapshot of a node's neighbor list on a given layer. */
+static inline uint16_t nanovec_hnsw_read_neighbors_seq(
+    const nanovec_hnsw_node_t *node,
+    uint16_t                   level,
+    uint32_t                  *out_buf,
+    uint16_t                   buf_cap
+) {
+    if (NANOVEC_UNLIKELY(node == NULL || level > node->level || out_buf == NULL || buf_cap == 0U)) {
+        return 0U;
+    }
+    const uint32_t *src = node->neighbors + node->offsets[level];
+    for (;;) {
+        uint32_t s1 = __atomic_load_n(&node->seq_lock, __ATOMIC_ACQUIRE);
+        if ((s1 & 1U) != 0U) {
+            nanovec_hnsw_cpu_relax();
+            continue;
+        }
+        uint16_t deg = __atomic_load_n(&node->counts[level], __ATOMIC_RELAXED);
+        if (deg > buf_cap) {
+            deg = buf_cap;
+        }
+        for (uint16_t i = 0U; i < deg; ++i) {
+            out_buf[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&node->seq_lock, __ATOMIC_RELAXED);
+        if (s1 == s2) {
+            return deg;
+        }
+    }
 }
 
 static inline bool nanovec_hnsw_is_tombstone(const nanovec_hnsw_t *hnsw, uint32_t node_id) {
@@ -297,6 +364,31 @@ nanovec_status_t nanovec_hnsw_select_neighbors_heuristic(
     bool                            keep_pruned,
     uint32_t                       *out_selected,
     uint16_t                       *out_count
+);
+
+/* Phase 62: Concurrent-Safe Bidirectional Edge Insertion & Graph Build */
+nanovec_status_t nanovec_hnsw_register_node_deferred(
+    nanovec_hnsw_t *hnsw,
+    nanovec_vid_t   vid,
+    const void     *vec,
+    uint16_t        level,
+    uint32_t       *out_node_id,
+    uint32_t       *out_old_ep,
+    int32_t        *out_old_max_level
+);
+
+nanovec_status_t nanovec_hnsw_insert(
+    nanovec_hnsw_t *hnsw,
+    nanovec_vid_t   vid,
+    const void     *vec
+);
+
+nanovec_status_t nanovec_hnsw_insert_batch_mt(
+    nanovec_hnsw_t      *hnsw,
+    const nanovec_vid_t *vids,
+    const void          *vecs,
+    size_t               count,
+    uint32_t             num_threads
 );
 
 #endif /* NANOVEC_INDEX_HNSW_H */
