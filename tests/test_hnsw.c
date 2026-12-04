@@ -130,9 +130,92 @@ static void test_hnsw_skiplist_topology_and_links(void) {
     nanovec_hnsw_destroy(&h);
 }
 
+static void test_hnsw_exponential_level_generator(void) {
+    const size_t SAMPLES = 200000U;
+
+    /* 1. Verify exact geometric decay P(l = k) = (1 / M^k) * (1 - 1 / M) for M=4 and M=16. */
+    const uint16_t ms[2] = {4U, 16U};
+    for (size_t mi = 0U; mi < 2U; ++mi) {
+        uint16_t              M = ms[mi];
+        nanovec_hnsw_params_t p = nanovec_hnsw_params_default();
+        p.m      = M;
+        p.m_max0 = (uint16_t)(M * 2U);
+        p.seed   = 0x57570000ULL + (uint64_t)M;
+
+        nanovec_hnsw_t h;
+        CHECK(nanovec_hnsw_init(&h, 16U, NANOVEC_METRIC_L2, 16U, &p) == NANOVEC_SUCCESS);
+
+        size_t hist[NANOVEC_HNSW_MAX_LEVELS];
+        memset(hist, 0, sizeof(hist));
+
+        for (size_t i = 0U; i < SAMPLES; ++i) {
+            uint16_t lvl = nanovec_hnsw_random_level(&h);
+            CHECK(lvl < NANOVEC_HNSW_MAX_LEVELS);
+            hist[lvl]++;
+        }
+
+        /* Check layers 0..3 against theoretical geometric probabilities within tight tolerance. */
+        double inv_m = 1.0 / (double)M;
+        double tail  = 1.0;
+        for (uint16_t l = 0U; l < 4U; ++l) {
+            double expected = tail * (1.0 - inv_m);
+            double observed = (double)hist[l] / (double)SAMPLES;
+            double sigma    = sqrt(expected * (1.0 - expected) / (double)SAMPLES);
+            double tol      = (5.0 * sigma > 0.002) ? (5.0 * sigma) : 0.002;
+            CHECK(fabs(observed - expected) <= tol);
+            tail *= inv_m;
+        }
+
+        /* Verify strict monotonic decay on populated lower layers. */
+        CHECK(hist[0] > hist[1] && hist[1] > hist[2] && hist[2] > hist[3]);
+        nanovec_hnsw_destroy(&h);
+    }
+
+    /* 2. Determinism: identical seeds yield identical sequences across random_level & sample_level. */
+    nanovec_hnsw_params_t p = nanovec_hnsw_params_default();
+    p.seed = 0x123456789ABCDEF0ULL;
+    nanovec_hnsw_t h1, h2;
+    CHECK(nanovec_hnsw_init(&h1, 16U, NANOVEC_METRIC_L2, 16U, &p) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_init(&h2, 16U, NANOVEC_METRIC_L2, 16U, &p) == NANOVEC_SUCCESS);
+    uint64_t st = p.seed;
+    for (int i = 0; i < 500; ++i) {
+        uint16_t l1 = nanovec_hnsw_random_level(&h1);
+        uint16_t l2 = nanovec_hnsw_random_level(&h2);
+        uint16_t l3 = nanovec_hnsw_sample_level(h1.m_l, &st);
+        CHECK(l1 == l2 && l2 == l3);
+    }
+    nanovec_hnsw_destroy(&h1);
+    nanovec_hnsw_destroy(&h2);
+
+    /* 3. Boundary & clamping safety (huge m_l, zero/negative/NaN m_l, NULL handle). */
+    uint64_t rng = 0xCAFEBABEULL;
+    CHECK(nanovec_hnsw_sample_level(1e6, &rng) == NANOVEC_HNSW_MAX_LEVELS - 1U);
+    CHECK(nanovec_hnsw_sample_level(0.0, &rng) == 0U);
+    CHECK(nanovec_hnsw_sample_level(-1.0, &rng) == 0U);
+    CHECK(nanovec_hnsw_sample_level(NAN, &rng) == 0U);
+    CHECK(nanovec_hnsw_sample_level(1.0, NULL) == 0U);
+    CHECK(nanovec_hnsw_random_level(NULL) == 0U);
+
+    /* 4. Integration: populate 2000 nodes with generated levels and verify topology. */
+    nanovec_hnsw_t h;
+    CHECK(nanovec_hnsw_init(&h, 16U, NANOVEC_METRIC_L2, 64U, &p) == NANOVEC_SUCCESS);
+    float vec[16];
+    memset(vec, 0, sizeof(vec));
+    for (uint32_t i = 0U; i < 2000U; ++i) {
+        vec[0] = (float)i;
+        uint16_t lvl = nanovec_hnsw_random_level(&h);
+        CHECK(nanovec_hnsw_register_node(&h, (uint64_t)i, vec, lvl, NULL) == NANOVEC_SUCCESS);
+    }
+    CHECK(h.node_count == 2000U && h.max_level >= 1);
+    CHECK(h.layer_counts[0] == 2000U && h.layer_counts[1] > 50U && h.layer_counts[1] < 250U);
+    CHECK(nanovec_hnsw_verify_topology(&h) == NANOVEC_SUCCESS);
+    nanovec_hnsw_destroy(&h);
+}
+
 int main(void) {
     test_hnsw_init_and_params();
     test_hnsw_skiplist_topology_and_links();
-    (void)printf("test_hnsw: Phase 56 HNSW topology tests PASSED\n");
+    test_hnsw_exponential_level_generator();
+    (void)printf("test_hnsw: Phase 56-57 HNSW topology & level generator tests PASSED\n");
     return 0;
 }

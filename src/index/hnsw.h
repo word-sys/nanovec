@@ -158,6 +158,10 @@ void nanovec_hnsw_destroy(nanovec_hnsw_t *hnsw);
 
 nanovec_status_t nanovec_hnsw_reserve(nanovec_hnsw_t *hnsw, uint32_t min_capacity);
 
+/* Phase 57: Exponential Decay Level Generator (l = floor(-ln(U) * m_L)) */
+uint16_t nanovec_hnsw_sample_level(double m_l, uint64_t *rng_state);
+uint16_t nanovec_hnsw_random_level(nanovec_hnsw_t *hnsw);
+
 nanovec_status_t nanovec_hnsw_register_node(
     nanovec_hnsw_t *hnsw,
     nanovec_vid_t   vid,

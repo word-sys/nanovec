@@ -368,6 +368,48 @@ nanovec_status_t nanovec_hnsw_reserve(nanovec_hnsw_t *hnsw, uint32_t min_capacit
     return NANOVEC_SUCCESS;
 }
 
+static inline uint64_t nanovec_hnsw_splitmix64_mix(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static inline uint16_t nanovec_hnsw_level_from_u64(double m_l, uint64_t r) {
+    if (NANOVEC_UNLIKELY(m_l <= 0.0 || !isfinite(m_l))) {
+        return 0U;
+    }
+    /* Map top 53 bits strictly into open interval (0.0, 1.0) so log(u) is always finite. */
+    double u = ((double)(r >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    double raw = -log(u) * m_l;
+    if (raw <= 0.0 || !isfinite(raw)) {
+        return 0U;
+    }
+    if (raw >= (double)(NANOVEC_HNSW_MAX_LEVELS - 1U)) {
+        return (uint16_t)(NANOVEC_HNSW_MAX_LEVELS - 1U);
+    }
+    return (uint16_t)floor(raw);
+}
+
+uint16_t nanovec_hnsw_sample_level(double m_l, uint64_t *rng_state) {
+    if (NANOVEC_UNLIKELY(rng_state == NULL)) {
+        return 0U;
+    }
+    *rng_state += 0x9E3779B97F4A7C15ULL;
+    uint64_t r = nanovec_hnsw_splitmix64_mix(*rng_state);
+    return nanovec_hnsw_level_from_u64(m_l, r);
+}
+
+uint16_t nanovec_hnsw_random_level(nanovec_hnsw_t *hnsw) {
+    if (NANOVEC_UNLIKELY(hnsw == NULL || !hnsw->initialized)) {
+        return 0U;
+    }
+    uint64_t s = __atomic_add_fetch(
+        &hnsw->rng_state, 0x9E3779B97F4A7C15ULL, __ATOMIC_RELAXED
+    );
+    uint64_t r = nanovec_hnsw_splitmix64_mix(s);
+    return nanovec_hnsw_level_from_u64(hnsw->m_l, r);
+}
+
 nanovec_status_t nanovec_hnsw_register_node(
     nanovec_hnsw_t *hnsw,
     nanovec_vid_t   vid,
