@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 Barın Güzeldemirci */
 
+#include "index/flat.h"
 #include "index/hnsw.h"
 
 #include <math.h>
@@ -391,12 +392,152 @@ static void test_hnsw_greedy_upper_routing(void) {
     nanovec_hnsw_destroy(&h);
 }
 
+static void test_hnsw_layer0_beam_search(void) {
+    /*
+     * Build a 16x16 2D lattice (256 nodes) with dense cycles on Layer 0,
+     * plus a 4x4 coarse grid on Layer 1 and a single top entry node on Layer 2.
+     */
+    const uint32_t SIDE = 16U;
+    const uint32_t N    = SIDE * SIDE;
+    const uint16_t dim  = 8U;
+
+    nanovec_hnsw_params_t p = nanovec_hnsw_params_default();
+    p.m         = 8U;
+    p.m_max0    = 16U;
+    p.ef_search = 32U;
+
+    nanovec_hnsw_t h;
+    CHECK(nanovec_hnsw_init(&h, dim, NANOVEC_METRIC_L2, N, &p) == NANOVEC_SUCCESS);
+
+    float    *vecs = (float *)calloc(N * (size_t)dim, sizeof(float));
+    uint64_t *vids = (uint64_t *)malloc(N * sizeof(uint64_t));
+    CHECK(vecs != NULL && vids != NULL);
+
+    for (uint32_t y = 0U; y < SIDE; ++y) {
+        for (uint32_t x = 0U; x < SIDE; ++x) {
+            uint32_t id = y * SIDE + x;
+            vids[id] = 5000ULL + (uint64_t)id;
+            vecs[id * dim + 0U] = (float)x;
+            vecs[id * dim + 1U] = (float)y;
+            uint16_t lvl = 0U;
+            if (x == 0U && y == 0U) {
+                lvl = 2U;
+            } else if ((x % 4U) == 0U && (y % 4U) == 0U) {
+                lvl = 1U;
+            }
+            CHECK(nanovec_hnsw_register_node(&h, vids[id], vecs + id * dim, lvl, NULL) ==
+                  NANOVEC_SUCCESS);
+        }
+    }
+
+    /* Connect 4-neighbor + diagonal lattice edges on Layer 0 (creates abundant cycles). */
+    for (uint32_t y = 0U; y < SIDE; ++y) {
+        for (uint32_t x = 0U; x < SIDE; ++x) {
+            uint32_t u = y * SIDE + x;
+            if (x + 1U < SIDE) {
+                CHECK(nanovec_hnsw_link_add_bidir(&h, u, u + 1U, 0U) == NANOVEC_SUCCESS);
+            }
+            if (y + 1U < SIDE) {
+                CHECK(nanovec_hnsw_link_add_bidir(&h, u, u + SIDE, 0U) == NANOVEC_SUCCESS);
+            }
+            if (x + 1U < SIDE && y + 1U < SIDE) {
+                CHECK(nanovec_hnsw_link_add_bidir(&h, u, u + SIDE + 1U, 0U) == NANOVEC_SUCCESS);
+            }
+        }
+    }
+    /* Connect Layer 1 4x4 grid. */
+    for (uint32_t y = 0U; y < SIDE; y += 4U) {
+        for (uint32_t x = 0U; x < SIDE; x += 4U) {
+            uint32_t u = y * SIDE + x;
+            if (x + 4U < SIDE) {
+                CHECK(nanovec_hnsw_link_add_bidir(&h, u, u + 4U, 1U) == NANOVEC_SUCCESS);
+            }
+            if (y + 4U < SIDE) {
+                CHECK(nanovec_hnsw_link_add_bidir(&h, u, u + 4U * SIDE, 1U) == NANOVEC_SUCCESS);
+            }
+        }
+    }
+    CHECK(nanovec_hnsw_verify_topology(&h) == NANOVEC_SUCCESS);
+
+    /* Query multiple coordinates and verify exact top-10 match against brute-force flat scan. */
+    const float qcoords[4][2] = {
+        {10.3f, 11.7f},
+        {0.1f,  0.2f},
+        {14.8f, 3.2f},
+        {7.5f,  7.5f}
+    };
+    const uint32_t K = 10U;
+
+    for (size_t qi = 0U; qi < 4U; ++qi) {
+        float q[8];
+        memset(q, 0, sizeof(q));
+        q[0] = qcoords[qi][0];
+        q[1] = qcoords[qi][1];
+
+        nanovec_result_t            truth[10], got[10];
+        size_t                      tn = 0U, gn = 0U;
+        nanovec_hnsw_search_stats_t st;
+
+        CHECK(nanovec_flat_search(q, vecs, vids, N, dim, NANOVEC_METRIC_L2, K, truth, &tn) ==
+              NANOVEC_SUCCESS);
+        CHECK(nanovec_hnsw_search(&h, q, K, 48U, got, &gn, &st) == NANOVEC_SUCCESS);
+        CHECK(tn == K && gn == K);
+        CHECK(st.layer0_hops > 0U && st.dist_evals <= N);
+
+        for (size_t r = 0U; r < K; ++r) {
+            CHECK(got[r].id == truth[r].id);
+            CHECK(fabsf(got[r].distance - truth[r].distance) < 1e-5f);
+        }
+
+        /* Also exercise heap-allocated ef > NANOVEC_HNSW_STACK_EF (64). */
+        CHECK(nanovec_hnsw_search(&h, q, K, 96U, got, &gn, &st) == NANOVEC_SUCCESS);
+        CHECK(gn == K && got[0].id == truth[0].id);
+    }
+
+    /* Tombstone routing test: tombstone the closest node (10,12) and its L1 hub (12,12). */
+    float q[8];
+    memset(q, 0, sizeof(q));
+    q[0] = 10.1f;
+    q[1] = 11.9f;
+    uint32_t dead1 = 12U * SIDE + 10U; /* Closest node to (10.1, 11.9) */
+    uint32_t dead2 = 12U * SIDE + 12U; /* Nearby L1 hub */
+    h.tombstones[dead1 >> 3] |= (uint8_t)(1U << (dead1 & 7U));
+    h.tombstones[dead2 >> 3] |= (uint8_t)(1U << (dead2 & 7U));
+    h.live_count -= 2U;
+
+    nanovec_result_t got[10];
+    size_t           gn = 0U;
+    CHECK(nanovec_hnsw_search(&h, q, 10U, 48U, got, &gn, NULL) == NANOVEC_SUCCESS);
+    CHECK(gn == 10U);
+    for (size_t r = 0U; r < gn; ++r) {
+        CHECK(got[r].id != vids[dead1] && got[r].id != vids[dead2]);
+    }
+    /* Next closest live node to (10.1, 11.9) is (10, 11) with dist^2 = 0.01 + 0.81 = 0.82. */
+    CHECK(got[0].id == vids[11U * SIDE + 10U]);
+
+    /* Edge cases: top_k=0, ef_search=0 (default), ef_search < top_k, NULL args. */
+    CHECK(nanovec_hnsw_search(&h, q, 0U, 32U, NULL, &gn, NULL) == NANOVEC_SUCCESS);
+    CHECK(gn == 0U);
+    CHECK(nanovec_hnsw_search(&h, q, 5U, 0U, got, &gn, NULL) == NANOVEC_SUCCESS);
+    CHECK(gn == 5U);
+    CHECK(nanovec_hnsw_search(&h, q, 10U, 2U, got, &gn, NULL) == NANOVEC_SUCCESS);
+    CHECK(gn == 10U);
+    CHECK(nanovec_hnsw_search(NULL, q, 5U, 32U, got, &gn, NULL) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_hnsw_search(&h, NULL, 5U, 32U, got, &gn, NULL) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_hnsw_search(&h, q, 5U, 32U, NULL, &gn, NULL) == NANOVEC_ERR_INVALID_ARG);
+
+    nanovec_hnsw_destroy(&h);
+    free(vecs);
+    free(vids);
+}
+
 int main(void) {
     test_hnsw_init_and_params();
     test_hnsw_skiplist_topology_and_links();
     test_hnsw_exponential_level_generator();
     test_hnsw_cache_node_layout_and_pool();
     test_hnsw_greedy_upper_routing();
-    (void)printf("test_hnsw: Phase 56-59 HNSW topology, levels, layout & greedy routing PASSED\n");
+    test_hnsw_layer0_beam_search();
+    (void)printf("test_hnsw: Phase 56-60 HNSW topology, routing & beam search PASSED\n");
     return 0;
 }

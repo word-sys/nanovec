@@ -250,4 +250,41 @@ nanovec_status_t nanovec_hnsw_greedy_descend(
     uint32_t             *out_total_hops
 );
 
+/* Phase 60: Multi-Candidate Beam Search on Layer 0 (and general layer search) */
+typedef struct nanovec_hnsw_candidate {
+    uint32_t node_id;
+    float    distance;
+} nanovec_hnsw_candidate_t;
+
+typedef struct nanovec_hnsw_search_stats {
+    uint32_t upper_hops;  /* Greedy routing hops across upper layers */
+    uint32_t layer0_hops; /* Candidate expansions on base layer 0 */
+    uint32_t dist_evals;  /* Distance evaluations during beam search */
+} nanovec_hnsw_search_stats_t;
+
+nanovec_status_t nanovec_hnsw_search_layer(
+    const nanovec_hnsw_t     *hnsw,
+    const void               *query,
+    uint32_t                  entry_id,
+    float                     entry_dist,
+    uint16_t                  level,
+    uint32_t                  ef,
+    bool                      filter_tombstones,
+    nanovec_hnsw_candidate_t *out_candidates,
+    size_t                    max_candidates,
+    size_t                   *out_count,
+    uint32_t                 *out_hops,
+    uint32_t                 *out_dist_evals
+);
+
+nanovec_status_t nanovec_hnsw_search(
+    const nanovec_hnsw_t        *hnsw,
+    const void                  *query,
+    uint32_t                     top_k,
+    uint32_t                     ef_search,
+    nanovec_result_t            *out_results,
+    size_t                      *out_count,
+    nanovec_hnsw_search_stats_t *out_stats
+);
+
 #endif /* NANOVEC_INDEX_HNSW_H */
