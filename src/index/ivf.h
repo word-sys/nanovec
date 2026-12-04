@@ -299,4 +299,39 @@ nanovec_status_t nanovec_ivf_index_search(
     nanovec_ivf_search_stats_t *out_stats
 );
 
+/* --------------------------------------------------------------------------
+ * Phase 55: IVF Benchmarking & Parameter Auto-Tuning
+ * -------------------------------------------------------------------------- */
+
+typedef struct nanovec_ivf_tune_config {
+    uint16_t         dim;
+    nanovec_metric_t metric;
+    nanovec_quant_t  quant;          /* NANOVEC_QUANT_NONE or NANOVEC_QUANT_SQ8 */
+    uint32_t         top_k;          /* e.g. 10 */
+    float            target_recall;  /* (0.0, 1.0], e.g. 0.95f */
+    uint32_t         max_candidates; /* 0 -> default (4 candidate nlist values) */
+    uint32_t         kmeans_iters;   /* 0 -> default (15) */
+    uint64_t         seed;           /* 0 -> default */
+} nanovec_ivf_tune_config_t;
+
+typedef struct nanovec_ivf_tune_result {
+    uint32_t best_nlist;      /* Selected optimal cluster count C */
+    uint32_t best_nprobe;     /* Minimal nprobe achieving target_recall */
+    float    achieved_recall; /* Measured Recall@K on calibration queries */
+    double   avg_query_us;    /* Average query latency in microseconds */
+    double   avg_scan_ratio;  /* Average fraction of live vectors scanned */
+    bool     target_met;      /* True if achieved_recall >= target_recall */
+} nanovec_ivf_tune_result_t;
+
+uint32_t nanovec_ivf_suggest_nlist(size_t vector_count);
+
+nanovec_status_t nanovec_ivf_autotune(
+    const float                     *base_vecs,
+    size_t                           base_count,
+    const float                     *query_vecs,
+    size_t                           query_count,
+    const nanovec_ivf_tune_config_t *cfg,
+    nanovec_ivf_tune_result_t       *out_result
+);
+
 #endif /* NANOVEC_INDEX_IVF_H */

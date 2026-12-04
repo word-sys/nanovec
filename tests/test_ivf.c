@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define CHECK(cond)                                                               \
     do {                                                                          \
@@ -1955,6 +1956,132 @@ static void test_gc_ivf_pq_compaction_and_updates(void) {
     free(vids);
 }
 
+static double test_now_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0.0;
+    }
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+static void test_ivf_benchmark_and_autotune(void) {
+    /* 1. Heuristic nlist scaling checks. */
+    CHECK(nanovec_ivf_suggest_nlist(0U) == 1U);
+    CHECK(nanovec_ivf_suggest_nlist(16U) == 1U);
+    CHECK(nanovec_ivf_suggest_nlist(1024U) == 32U);
+    CHECK(nanovec_ivf_suggest_nlist(4096U) == 128U);
+    CHECK(nanovec_ivf_suggest_nlist(1000000U) >= 1000U &&
+          nanovec_ivf_suggest_nlist(1000000U) <= 65536U);
+
+    /* 2. Synthetic clustered dataset (N=4096, dim=64, 40 calibration queries). */
+    const uint16_t dim   = 64U;
+    const size_t   N     = 4096U;
+    const size_t   Q     = 40U;
+    const uint32_t K     = 10U;
+    const uint32_t ng    = 48U;
+
+    float *centers = (float *)malloc((size_t)ng * (size_t)dim * sizeof(float));
+    float *base    = (float *)malloc(N * (size_t)dim * sizeof(float));
+    float *queries = (float *)malloc(Q * (size_t)dim * sizeof(float));
+    CHECK(centers != NULL && base != NULL && queries != NULL);
+
+    uint64_t rng = 0x55554155544F5455ULL;
+    for (uint32_t g = 0U; g < ng; ++g) {
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t raw = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+            centers[(size_t)g * dim + d] = (float)raw * 0.005f;
+        }
+        centers[(size_t)g * dim + (g % dim)] += 3.5f;
+    }
+    for (size_t i = 0U; i < N; ++i) {
+        uint32_t g = (uint32_t)(i % ng);
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t noise = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+            base[i * dim + d] = centers[(size_t)g * dim + d] + (float)noise * 0.0012f;
+        }
+    }
+    for (size_t q = 0U; q < Q; ++q) {
+        uint32_t g = (uint32_t)(rng_next(&rng) % ng);
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t noise = (int32_t)(rng_next(&rng) % 2001ULL) - 1000;
+            queries[q * dim + d] = centers[(size_t)g * dim + d] + (float)noise * 0.0016f;
+        }
+    }
+
+    /* Baseline brute-force flat latency for comparison. */
+    nanovec_result_t flat_res[10];
+    size_t           fn = 0U;
+    double           t0 = test_now_us();
+    for (size_t q = 0U; q < Q; ++q) {
+        CHECK(nanovec_flat_search(
+                  queries + q * dim, base, NULL, N, dim, NANOVEC_METRIC_L2, K, flat_res, &fn
+              ) == NANOVEC_SUCCESS);
+    }
+    double flat_us = (test_now_us() - t0) / (double)Q;
+
+    /* 3. Auto-tune IVF-Flat targeting 95% Recall@10. */
+    nanovec_ivf_tune_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.dim            = dim;
+    cfg.metric         = NANOVEC_METRIC_L2;
+    cfg.quant          = NANOVEC_QUANT_NONE;
+    cfg.top_k          = K;
+    cfg.target_recall  = 0.95f;
+    cfg.max_candidates = 4U;
+    cfg.kmeans_iters   = 15U;
+    cfg.seed           = 0x55AAULL;
+
+    nanovec_ivf_tune_result_t tune_fp32;
+    CHECK(nanovec_ivf_autotune(base, N, queries, Q, &cfg, &tune_fp32) == NANOVEC_SUCCESS);
+    CHECK(tune_fp32.target_met);
+    CHECK(tune_fp32.achieved_recall >= 0.95f);
+    CHECK(tune_fp32.best_nlist >= 1U && tune_fp32.best_nprobe >= 1U &&
+          tune_fp32.best_nprobe <= tune_fp32.best_nlist);
+    CHECK(tune_fp32.avg_scan_ratio > 0.0 && tune_fp32.avg_scan_ratio < 0.50);
+
+    (void)printf(
+        "  [IVF-AutoTune FP32] N=%zu dim=%u | C=%u nprobe=%u | Recall@%u=%.1f%% | "
+        "scan=%.1f%% | ivf=%.1f us vs flat=%.1f us\n",
+        N, dim, tune_fp32.best_nlist, tune_fp32.best_nprobe, K,
+        (double)tune_fp32.achieved_recall * 100.0,
+        tune_fp32.avg_scan_ratio * 100.0,
+        tune_fp32.avg_query_us, flat_us
+    );
+
+    /* 4. Auto-tune IVF-SQ8 targeting 90% Recall@10. */
+    cfg.quant         = NANOVEC_QUANT_SQ8;
+    cfg.target_recall = 0.90f;
+    nanovec_ivf_tune_result_t tune_sq8;
+    CHECK(nanovec_ivf_autotune(base, N, queries, Q, &cfg, &tune_sq8) == NANOVEC_SUCCESS);
+    CHECK(tune_sq8.target_met);
+    CHECK(tune_sq8.achieved_recall >= 0.90f);
+    CHECK(tune_sq8.best_nlist >= 1U && tune_sq8.best_nprobe >= 1U &&
+          tune_sq8.best_nprobe <= tune_sq8.best_nlist);
+
+    (void)printf(
+        "  [IVF-AutoTune SQ8 ] N=%zu dim=%u | C=%u nprobe=%u | Recall@%u=%.1f%% | "
+        "scan=%.1f%% | ivf=%.1f us\n",
+        N, dim, tune_sq8.best_nlist, tune_sq8.best_nprobe, K,
+        (double)tune_sq8.achieved_recall * 100.0,
+        tune_sq8.avg_scan_ratio * 100.0,
+        tune_sq8.avg_query_us
+    );
+
+    /* 5. Invalid-arg guards. */
+    nanovec_ivf_tune_result_t bad_res;
+    CHECK(nanovec_ivf_autotune(NULL, N, queries, Q, &cfg, &bad_res) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_ivf_autotune(base, 0U, queries, Q, &cfg, &bad_res) == NANOVEC_ERR_INVALID_ARG);
+    cfg.target_recall = 1.5f;
+    CHECK(nanovec_ivf_autotune(base, N, queries, Q, &cfg, &bad_res) == NANOVEC_ERR_INVALID_ARG);
+    cfg.target_recall = 0.95f;
+    cfg.metric        = NANOVEC_METRIC_HAMMING;
+    CHECK(nanovec_ivf_autotune(base, N, queries, Q, &cfg, &bad_res) == NANOVEC_ERR_INVALID_ARG);
+
+    free(centers);
+    free(base);
+    free(queries);
+}
+
 int main(void) {
     test_heap_alignment_and_modes();
     test_topk_and_minmax_equivalence();
@@ -1976,6 +2103,7 @@ int main(void) {
     test_ivf_pq_cosine_dot_and_edge_cases();
     test_gc_ivf_flat_and_sq8_compaction();
     test_gc_ivf_pq_compaction_and_updates();
-    (void)printf("test_ivf: Phase 46-54 heap, flat, IVF (FP32+SQ8+PQ) & GC tests PASSED\n");
+    test_ivf_benchmark_and_autotune();
+    (void)printf("test_ivf: Phase 46-55 Module 6 (Flat + IVF + GC + AutoTune) ALL PASSED\n");
     return 0;
 }

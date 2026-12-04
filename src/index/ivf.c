@@ -13,6 +13,7 @@
 #include <float.h>
 #include <math.h>
 #include <string.h>
+#include <time.h>
 
 #define NANOVEC_IVF_FLAG_SPHERICAL (1U << 0)
 
@@ -1699,6 +1700,337 @@ nanovec_status_t nanovec_ivf_index_search(
     }
     if (heap_probes) {
         nanovec_aligned_free(probes);
+    }
+    return st;
+}
+
+/* ==========================================================================
+ * Phase 55: IVF Benchmarking & Parameter Auto-Tuning
+ * ========================================================================== */
+
+static double nanovec_ivf_now_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0.0;
+    }
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+uint32_t nanovec_ivf_suggest_nlist(size_t vector_count) {
+    if (vector_count < 32U) {
+        return 1U;
+    }
+    double   root  = sqrt((double)vector_count);
+    double   mult  = (vector_count >= 4096U) ? 2.0 : 1.0;
+    uint32_t nlist = (uint32_t)(root * mult + 0.5);
+    uint32_t max_c = (uint32_t)(vector_count / 16U);
+    if (max_c < 1U) {
+        max_c = 1U;
+    }
+    if (max_c > 65536U) {
+        max_c = 65536U;
+    }
+    if (nlist < 1U) {
+        nlist = 1U;
+    }
+    if (nlist > max_c) {
+        nlist = max_c;
+    }
+    return nlist;
+}
+
+static size_t nanovec_ivf_count_hits(
+    const nanovec_result_t *got,
+    size_t                  got_n,
+    const nanovec_result_t *truth,
+    size_t                  truth_n
+) {
+    size_t hits = 0U;
+    for (size_t i = 0U; i < got_n; ++i) {
+        for (size_t j = 0U; j < truth_n; ++j) {
+            if (got[i].id == truth[j].id) {
+                hits++;
+                break;
+            }
+        }
+    }
+    return hits;
+}
+
+static nanovec_status_t nanovec_ivf_eval_nprobe(
+    const nanovec_ivf_index_t *idx,
+    const float               *queries,
+    size_t                     query_count,
+    const nanovec_result_t    *truth_all,
+    uint32_t                   top_k,
+    uint32_t                   nprobe,
+    nanovec_result_t          *scratch_res,
+    float                     *out_recall,
+    double                    *out_avg_us,
+    double                    *out_scan_ratio
+) {
+    const size_t dim           = (size_t)idx->coarse.dim;
+    size_t       total_hits    = 0U;
+    size_t       total_truth   = query_count * (size_t)top_k;
+    size_t       total_scanned = 0U;
+
+    double t0 = nanovec_ivf_now_us();
+    for (size_t q = 0U; q < query_count; ++q) {
+        size_t                     got_n = 0U;
+        nanovec_ivf_search_stats_t stats;
+        nanovec_status_t           st = nanovec_ivf_index_search(
+            idx, queries + q * dim, top_k, nprobe, scratch_res, &got_n, &stats
+        );
+        if (st != NANOVEC_SUCCESS) {
+            return st;
+        }
+        total_scanned += stats.vectors_scanned;
+        total_hits    += nanovec_ivf_count_hits(
+            scratch_res, got_n, truth_all + q * (size_t)top_k, (size_t)top_k
+        );
+    }
+    double elapsed = nanovec_ivf_now_us() - t0;
+    if (elapsed < 0.0) {
+        elapsed = 0.0;
+    }
+
+    *out_recall     = (total_truth > 0U) ? (float)((double)total_hits / (double)total_truth) : 0.0f;
+    *out_avg_us     = (query_count > 0U) ? (elapsed / (double)query_count) : 0.0;
+    *out_scan_ratio = (query_count > 0U && idx->live_count > 0U)
+        ? ((double)total_scanned / ((double)query_count * (double)idx->live_count))
+        : 0.0;
+    return NANOVEC_SUCCESS;
+}
+
+nanovec_status_t nanovec_ivf_autotune(
+    const float                     *base_vecs,
+    size_t                           base_count,
+    const float                     *query_vecs,
+    size_t                           query_count,
+    const nanovec_ivf_tune_config_t *cfg,
+    nanovec_ivf_tune_result_t       *out_result
+) {
+    if (out_result != NULL) {
+        memset(out_result, 0, sizeof(*out_result));
+    }
+    if (NANOVEC_UNLIKELY(
+            base_vecs == NULL || base_count == 0U || query_vecs == NULL || query_count == 0U ||
+            cfg == NULL || out_result == NULL || cfg->dim == 0U || cfg->top_k == 0U ||
+            cfg->target_recall <= 0.0f || cfg->target_recall > 1.0f ||
+            !nanovec_ivf_metric_supported(cfg->metric) ||
+            (cfg->quant != NANOVEC_QUANT_NONE && cfg->quant != NANOVEC_QUANT_SQ8)
+        )) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid ivf_autotune args"
+        );
+    }
+
+    uint32_t eff_k = ((size_t)cfg->top_k < base_count) ? cfg->top_k : (uint32_t)base_count;
+
+    /* Step 1: Compute exact FP32 brute-force ground truth for all calibration queries. */
+    nanovec_result_t *truth_all = (nanovec_result_t *)nanovec_aligned_alloc(
+        NANOVEC_CACHE_LINE,
+        nanovec_align_up(query_count * (size_t)eff_k * sizeof(nanovec_result_t), NANOVEC_CACHE_LINE)
+    );
+    nanovec_result_t *scratch_res = (nanovec_result_t *)nanovec_aligned_alloc(
+        NANOVEC_CACHE_LINE,
+        nanovec_align_up((size_t)eff_k * sizeof(nanovec_result_t), NANOVEC_CACHE_LINE)
+    );
+    nanovec_vid_t *vids = (nanovec_vid_t *)nanovec_aligned_alloc(
+        NANOVEC_CACHE_LINE,
+        nanovec_align_up(base_count * sizeof(nanovec_vid_t), NANOVEC_CACHE_LINE)
+    );
+    if (NANOVEC_UNLIKELY(truth_all == NULL || scratch_res == NULL || vids == NULL)) {
+        nanovec_aligned_free(truth_all);
+        nanovec_aligned_free(scratch_res);
+        nanovec_aligned_free(vids);
+        return NANOVEC_ERR_OOM;
+    }
+
+    for (size_t i = 0U; i < base_count; ++i) {
+        vids[i] = (nanovec_vid_t)i;
+    }
+
+    nanovec_status_t st = NANOVEC_SUCCESS;
+    for (size_t q = 0U; q < query_count; ++q) {
+        size_t tn = 0U;
+        st = nanovec_flat_search(
+            query_vecs + q * (size_t)cfg->dim,
+            base_vecs,
+            NULL,
+            base_count,
+            cfg->dim,
+            cfg->metric,
+            eff_k,
+            truth_all + q * (size_t)eff_k,
+            &tn
+        );
+        if (st != NANOVEC_SUCCESS) {
+            nanovec_aligned_free(truth_all);
+            nanovec_aligned_free(scratch_res);
+            nanovec_aligned_free(vids);
+            return st;
+        }
+    }
+
+    /* Step 2: Generate deduplicated candidate nlist grid around sqrt(base_count). */
+    uint32_t max_cands = (cfg->max_candidates > 0U && cfg->max_candidates <= 8U)
+        ? cfg->max_candidates
+        : 4U;
+    uint32_t base_c    = nanovec_ivf_suggest_nlist(base_count);
+    uint32_t max_nlist = (uint32_t)(base_count / 16U);
+    if (max_nlist < 1U) {
+        max_nlist = 1U;
+    }
+    if (max_nlist > 65536U) {
+        max_nlist = 65536U;
+    }
+
+    const double scales[8] = {0.5, 1.0, 2.0, 4.0, 0.25, 3.0, 6.0, 8.0};
+    uint32_t     cands[8];
+    uint32_t     num_cands = 0U;
+
+    for (uint32_t s = 0U; s < 8U && num_cands < max_cands; ++s) {
+        uint32_t c = (uint32_t)((double)base_c * scales[s] + 0.5);
+        if (c < 1U) c = 1U;
+        if (c > max_nlist) c = max_nlist;
+
+        bool dup = false;
+        for (uint32_t j = 0U; j < num_cands; ++j) {
+            if (cands[j] == c) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            cands[num_cands++] = c;
+        }
+    }
+    if (num_cands == 0U) {
+        cands[num_cands++] = 1U;
+    }
+
+    /* Step 3: Evaluate each candidate C using binary search over nprobe in [1, C]. */
+    nanovec_ivf_tune_result_t best;
+    memset(&best, 0, sizeof(best));
+    bool has_best = false;
+
+    nanovec_ivf_train_params_t tp;
+    tp.max_iters = (cfg->kmeans_iters > 0U) ? cfg->kmeans_iters : 15U;
+    tp.tol       = NANOVEC_IVF_DEFAULT_TOL;
+    tp.seed      = (cfg->seed != 0ULL) ? cfg->seed : NANOVEC_IVF_DEFAULT_SEED;
+    tp.spherical = (cfg->metric == NANOVEC_METRIC_COSINE);
+
+    for (uint32_t ci = 0U; ci < num_cands; ++ci) {
+        uint32_t            nlist = cands[ci];
+        nanovec_ivf_index_t idx;
+
+        if (cfg->quant == NANOVEC_QUANT_SQ8) {
+            st = nanovec_ivf_index_init_sq8(&idx, cfg->dim, cfg->metric, nlist, true);
+        } else {
+            st = nanovec_ivf_index_init(&idx, cfg->dim, cfg->metric, nlist);
+        }
+        if (st != NANOVEC_SUCCESS) {
+            break;
+        }
+
+        st = nanovec_ivf_index_train(&idx, base_vecs, base_count, &tp, NULL);
+        if (st == NANOVEC_SUCCESS) {
+            st = nanovec_ivf_index_add_batch(&idx, vids, base_vecs, base_count);
+        }
+        if (st != NANOVEC_SUCCESS) {
+            nanovec_ivf_index_destroy(&idx);
+            break;
+        }
+
+        /* Binary search minimal nprobe in [1..nlist] meeting target_recall. */
+        uint32_t lo       = 1U;
+        uint32_t hi       = nlist;
+        uint32_t best_p   = nlist;
+        float    best_rec = 0.0f;
+        double   best_us  = DBL_MAX;
+        double   best_sr  = 1.0;
+        bool     met      = false;
+
+        while (lo <= hi) {
+            uint32_t mid = lo + (hi - lo) / 2U;
+            float    rec = 0.0f;
+            double   us  = 0.0;
+            double   sr  = 0.0;
+
+            st = nanovec_ivf_eval_nprobe(
+                &idx, query_vecs, query_count, truth_all, eff_k, mid,
+                scratch_res, &rec, &us, &sr
+            );
+            if (st != NANOVEC_SUCCESS) {
+                break;
+            }
+
+            if (rec >= cfg->target_recall) {
+                met      = true;
+                best_p   = mid;
+                best_rec = rec;
+                best_us  = us;
+                best_sr  = sr;
+                if (mid == 1U) {
+                    break;
+                }
+                hi = mid - 1U;
+            } else {
+                if (!met && (rec > best_rec || (rec == best_rec && us < best_us))) {
+                    best_p   = mid;
+                    best_rec = rec;
+                    best_us  = us;
+                    best_sr  = sr;
+                }
+                lo = mid + 1U;
+            }
+        }
+
+        nanovec_ivf_index_destroy(&idx);
+        if (st != NANOVEC_SUCCESS) {
+            break;
+        }
+
+        bool better = false;
+        if (!has_best) {
+            better = true;
+        } else if (met && !best.target_met) {
+            better = true;
+        } else if (met == best.target_met) {
+            if (met) {
+                /* Both meet target: prefer lower latency, then lower scan ratio. */
+                if (best_us < best.avg_query_us ||
+                    (best_us == best.avg_query_us && best_sr < best.avg_scan_ratio)) {
+                    better = true;
+                }
+            } else {
+                /* Neither meets target: prefer higher recall, then lower latency. */
+                if (best_rec > best.achieved_recall ||
+                    (best_rec == best.achieved_recall && best_us < best.avg_query_us)) {
+                    better = true;
+                }
+            }
+        }
+
+        if (better) {
+            best.best_nlist      = nlist;
+            best.best_nprobe     = best_p;
+            best.achieved_recall = best_rec;
+            best.avg_query_us    = best_us;
+            best.avg_scan_ratio  = best_sr;
+            best.target_met      = met;
+            has_best             = true;
+        }
+    }
+
+    nanovec_aligned_free(truth_all);
+    nanovec_aligned_free(scratch_res);
+    nanovec_aligned_free(vids);
+
+    if (st == NANOVEC_SUCCESS && has_best) {
+        *out_result = best;
     }
     return st;
 }
