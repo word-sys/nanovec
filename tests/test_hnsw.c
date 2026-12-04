@@ -531,6 +531,97 @@ static void test_hnsw_layer0_beam_search(void) {
     free(vids);
 }
 
+static void test_hnsw_heuristic_neighbor_diversity(void) {
+    nanovec_hnsw_t h;
+    CHECK(nanovec_hnsw_init(&h, 4U, NANOVEC_METRIC_L2, 16U, NULL) == NANOVEC_SUCCESS);
+
+    /*
+     * 2D geometric setup (in R^4 with z=w=0):
+     *   0: base (0, 0)
+     *   1..4: Cluster A (+X): (1.0, 0), (1.1, 0), (1.2, 0), (1.3, 0)
+     *   5:    Cluster B (-X): (-2.0, 0)
+     *   6:    Cluster C (+Y): (0.0, 2.5)
+     */
+    const float pts[7][4] = {
+        { 0.0f, 0.0f, 0.0f, 0.0f},
+        { 1.0f, 0.0f, 0.0f, 0.0f},
+        { 1.1f, 0.0f, 0.0f, 0.0f},
+        { 1.2f, 0.0f, 0.0f, 0.0f},
+        { 1.3f, 0.0f, 0.0f, 0.0f},
+        {-2.0f, 0.0f, 0.0f, 0.0f},
+        { 0.0f, 2.5f, 0.0f, 0.0f}
+    };
+    for (uint32_t i = 0U; i < 7U; ++i) {
+        CHECK(nanovec_hnsw_register_node(&h, (uint64_t)i, pts[i], 0U, NULL) == NANOVEC_SUCCESS);
+    }
+
+    /* Pass unsorted candidates including self-loop (0) and a duplicate (1). */
+    nanovec_hnsw_candidate_t cands[8] = {
+        {6U, 6.25f},
+        {4U, 1.69f},
+        {0U, 0.00f}, /* Self-loop: must be filtered */
+        {2U, 1.21f},
+        {1U, 1.00f},
+        {5U, 4.00f},
+        {3U, 1.44f},
+        {1U, 1.00f}  /* Duplicate: must be deduplicated */
+    };
+
+    uint32_t sel[8];
+    uint16_t sel_n = 0U;
+
+    /* Strict diversity (keep_pruned = false, max = 3): must pick {1 (+X), 5 (-X), 6 (+Y)}. */
+    CHECK(nanovec_hnsw_select_neighbors_heuristic(&h, 0U, cands, 8U, 3U, false, sel, &sel_n) ==
+          NANOVEC_SUCCESS);
+    CHECK(sel_n == 3U && sel[0] == 1U && sel[1] == 5U && sel[2] == 6U);
+
+    /* Strict diversity with max = 4: still only 3 diverse directions exist -> returns 3. */
+    CHECK(nanovec_hnsw_select_neighbors_heuristic(&h, 0U, cands, 8U, 4U, false, sel, &sel_n) ==
+          NANOVEC_SUCCESS);
+    CHECK(sel_n == 3U && sel[0] == 1U && sel[1] == 5U && sel[2] == 6U);
+
+    /* With keep_pruned = true and max = 4: 4th slot backfilled by closest pruned node (2). */
+    CHECK(nanovec_hnsw_select_neighbors_heuristic(&h, 0U, cands, 8U, 4U, true, sel, &sel_n) ==
+          NANOVEC_SUCCESS);
+    CHECK(sel_n == 4U && sel[0] == 1U && sel[1] == 5U && sel[2] == 6U && sel[3] == 2U);
+
+    /* Exercise heap-allocated path (cand_count = 320 > 256 stack cap). */
+    for (uint32_t i = 7U; i < 330U; ++i) {
+        float v[4] = {(float)i * 0.05f, (float)(i % 13U) * 0.1f, 0.0f, 0.0f};
+        CHECK(nanovec_hnsw_register_node(&h, (uint64_t)i, v, 0U, NULL) == NANOVEC_SUCCESS);
+    }
+    nanovec_hnsw_candidate_t *big_c = (nanovec_hnsw_candidate_t *)malloc(
+        320U * sizeof(nanovec_hnsw_candidate_t)
+    );
+    CHECK(big_c != NULL);
+    for (uint32_t i = 0U; i < 320U; ++i) {
+        big_c[i].node_id  = i + 1U;
+        big_c[i].distance = nanovec_hnsw_pair_dist(&h, 0U, i + 1U);
+    }
+    uint32_t big_sel[16];
+    CHECK(nanovec_hnsw_select_neighbors_heuristic(&h, 0U, big_c, 320U, 16U, true, big_sel, &sel_n) ==
+          NANOVEC_SUCCESS);
+    CHECK(sel_n == 16U);
+    for (uint16_t i = 0U; i < sel_n; ++i) {
+        CHECK(big_sel[i] != 0U && big_sel[i] < h.node_count);
+        for (uint16_t j = (uint16_t)(i + 1U); j < sel_n; ++j) {
+            CHECK(big_sel[i] != big_sel[j]);
+        }
+    }
+    free(big_c);
+
+    /* Empty & invalid-arg checks. */
+    CHECK(nanovec_hnsw_select_neighbors_heuristic(&h, 0U, NULL, 0U, 8U, true, sel, &sel_n) ==
+          NANOVEC_SUCCESS);
+    CHECK(sel_n == 0U);
+    CHECK(nanovec_hnsw_select_neighbors_heuristic(NULL, 0U, cands, 8U, 4U, true, sel, &sel_n) ==
+          NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_hnsw_select_neighbors_heuristic(&h, 9999U, cands, 8U, 4U, true, sel, &sel_n) ==
+          NANOVEC_ERR_INVALID_ARG);
+
+    nanovec_hnsw_destroy(&h);
+}
+
 int main(void) {
     test_hnsw_init_and_params();
     test_hnsw_skiplist_topology_and_links();
@@ -538,6 +629,7 @@ int main(void) {
     test_hnsw_cache_node_layout_and_pool();
     test_hnsw_greedy_upper_routing();
     test_hnsw_layer0_beam_search();
-    (void)printf("test_hnsw: Phase 56-60 HNSW topology, routing & beam search PASSED\n");
+    test_hnsw_heuristic_neighbor_diversity();
+    (void)printf("test_hnsw: Phase 56-61 HNSW topology, search & heuristic selection PASSED\n");
     return 0;
 }

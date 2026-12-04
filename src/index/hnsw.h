@@ -287,4 +287,16 @@ nanovec_status_t nanovec_hnsw_search(
     nanovec_hnsw_search_stats_t *out_stats
 );
 
+/* Phase 61: Heuristic Neighbor Selection with Directional Diversity */
+nanovec_status_t nanovec_hnsw_select_neighbors_heuristic(
+    const nanovec_hnsw_t           *hnsw,
+    uint32_t                        base_id,
+    const nanovec_hnsw_candidate_t *candidates,
+    size_t                          cand_count,
+    uint16_t                        max_neighbors,
+    bool                            keep_pruned,
+    uint32_t                       *out_selected,
+    uint16_t                       *out_count
+);
+
 #endif /* NANOVEC_INDEX_HNSW_H */
