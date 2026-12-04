@@ -212,10 +212,68 @@ static void test_hnsw_exponential_level_generator(void) {
     nanovec_hnsw_destroy(&h);
 }
 
+static void test_hnsw_cache_node_layout_and_pool(void) {
+    /* Verify 1-cache-line header and 64B-aligned neighbors[] layout. */
+    CHECK(sizeof(nanovec_hnsw_node_t) == 64U);
+    CHECK(offsetof(nanovec_hnsw_node_t, neighbors) == 64U);
+    CHECK(nanovec_hnsw_node_bytes(16U, 32U, 0U) == 192U); /* 64B hdr + 128B L0 = 3 cache lines */
+    CHECK(nanovec_hnsw_node_bytes(16U, 32U, 1U) == 256U); /* + 64B L1 = 4 cache lines */
+    CHECK(nanovec_hnsw_node_bytes(16U, 32U, 2U) == 320U); /* + 64B L2 = 5 cache lines */
+
+    nanovec_hnsw_t h;
+    CHECK(nanovec_hnsw_init(&h, 32U, NANOVEC_METRIC_L2, 64U, NULL) == NANOVEC_SUCCESS);
+
+    float vec[32];
+    memset(vec, 0, sizeof(vec));
+
+    /* Register 10 consecutive level-0 nodes -> must sit physically contiguous in chunk 0. */
+    for (uint32_t i = 0U; i < 10U; ++i) {
+        vec[0] = (float)i;
+        CHECK(nanovec_hnsw_register_node(&h, (uint64_t)i, vec, 0U, NULL) == NANOVEC_SUCCESS);
+        CHECK(((uintptr_t)h.nodes[i] & 63U) == 0U);
+        CHECK(((uintptr_t)h.nodes[i]->neighbors & 63U) == 0U);
+    }
+    const nanovec_hnsw_node_t *saved_node0 = h.nodes[0];
+    for (uint32_t i = 0U; i < 9U; ++i) {
+        uintptr_t diff = (uintptr_t)h.nodes[i + 1U] - (uintptr_t)h.nodes[i];
+        CHECK(diff == 192U);
+    }
+
+    /* Register 2000 more nodes (~384+ KiB) to force multi-chunk pool expansion. */
+    for (uint32_t i = 10U; i < 2010U; ++i) {
+        vec[0] = (float)i;
+        uint16_t lvl = nanovec_hnsw_random_level(&h);
+        CHECK(nanovec_hnsw_register_node(&h, (uint64_t)i, vec, lvl, NULL) == NANOVEC_SUCCESS);
+        CHECK(((uintptr_t)h.nodes[i] & 63U) == 0U);
+    }
+
+    /* Pointer stability: node 0 must NOT have moved after chunk expansion. */
+    CHECK(h.nodes[0] == saved_node0);
+    CHECK(h.nodes[0]->vid == 0ULL);
+
+    nanovec_hnsw_layout_stats_t st;
+    nanovec_hnsw_layout_stats(&h, &st);
+    CHECK(st.node_header_bytes == 64U);
+    CHECK(st.level0_node_bytes == 192U);
+    CHECK(st.pool_chunks >= 2U);
+    CHECK(st.total_node_bytes >= 2010U * 192U);
+    CHECK(st.pool_allocated_bytes >= st.total_node_bytes);
+    CHECK(st.total_vector_bytes == 2010U * 32U * sizeof(float));
+
+    /* Exercise prefetch helper safely (valid + out-of-range node IDs). */
+    nanovec_hnsw_prefetch_node(&h, 0U);
+    nanovec_hnsw_prefetch_node(&h, 2009U);
+    nanovec_hnsw_prefetch_node(&h, 999999U);
+
+    CHECK(nanovec_hnsw_verify_topology(&h) == NANOVEC_SUCCESS);
+    nanovec_hnsw_destroy(&h);
+}
+
 int main(void) {
     test_hnsw_init_and_params();
     test_hnsw_skiplist_topology_and_links();
     test_hnsw_exponential_level_generator();
-    (void)printf("test_hnsw: Phase 56-57 HNSW topology & level generator tests PASSED\n");
+    test_hnsw_cache_node_layout_and_pool();
+    (void)printf("test_hnsw: Phase 56-58 HNSW topology, levels & cache layout tests PASSED\n");
     return 0;
 }

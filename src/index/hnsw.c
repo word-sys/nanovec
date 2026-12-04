@@ -4,14 +4,16 @@
 #include "index/hnsw.h"
 #include "core/alloc.h"
 #include "core/error.h"
+#include "math/prefetch.h"
 #include "quant/bq.h"
 
 #include <math.h>
 #include <string.h>
 
-#define NANOVEC_HNSW_MIN_CAPACITY  16U
-#define NANOVEC_HNSW_MAP_MIN_SLOTS 64U
-#define NANOVEC_HNSW_MAX_M         256U
+#define NANOVEC_HNSW_MIN_CAPACITY     16U
+#define NANOVEC_HNSW_MAP_MIN_SLOTS    64U
+#define NANOVEC_HNSW_MAX_M            127U
+#define NANOVEC_HNSW_NODE_CHUNK_BYTES (256U * 1024U)
 
 static inline uint64_t nanovec_hnsw_hash_u64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
@@ -50,23 +52,59 @@ size_t nanovec_hnsw_node_bytes(uint16_t m, uint16_t m_max0, uint16_t level) {
     return nanovec_align_up(raw_bytes, NANOVEC_CACHE_LINE);
 }
 
+static void nanovec_hnsw_pool_destroy(nanovec_hnsw_t *hnsw) {
+    nanovec_hnsw_node_chunk_t *cur = hnsw->node_chunks;
+    while (cur != NULL) {
+        nanovec_hnsw_node_chunk_t *next = cur->next;
+        nanovec_aligned_free(cur->base);
+        nanovec_aligned_free(cur);
+        cur = next;
+    }
+    hnsw->node_chunks      = NULL;
+    hnsw->total_node_bytes = 0U;
+}
+
 static nanovec_hnsw_node_t *nanovec_hnsw_node_alloc(
-    const nanovec_hnsw_t *hnsw,
-    nanovec_vid_t         vid,
-    uint16_t              level
+    nanovec_hnsw_t *hnsw,
+    nanovec_vid_t   vid,
+    uint16_t        level,
+    size_t         *out_bytes
 ) {
     size_t bytes = nanovec_hnsw_node_bytes(hnsw->m, hnsw->m_max0, level);
     if (NANOVEC_UNLIKELY(bytes == 0U)) {
         return NULL;
     }
 
-    nanovec_hnsw_node_t *node = (nanovec_hnsw_node_t *)nanovec_aligned_calloc(
-        NANOVEC_CACHE_LINE, 1U, bytes
-    );
-    if (NANOVEC_UNLIKELY(node == NULL)) {
-        return NULL;
+    nanovec_hnsw_node_chunk_t *chunk = hnsw->node_chunks;
+    if (chunk == NULL || (chunk->capacity - chunk->used) < bytes) {
+        size_t chunk_cap = (bytes > NANOVEC_HNSW_NODE_CHUNK_BYTES)
+            ? bytes
+            : NANOVEC_HNSW_NODE_CHUNK_BYTES;
+        chunk_cap = nanovec_align_up(chunk_cap, NANOVEC_CACHE_LINE);
+
+        nanovec_hnsw_node_chunk_t *fresh = (nanovec_hnsw_node_chunk_t *)nanovec_aligned_calloc(
+            NANOVEC_CACHE_LINE, 1U, sizeof(nanovec_hnsw_node_chunk_t)
+        );
+        if (NANOVEC_UNLIKELY(fresh == NULL)) {
+            return NULL;
+        }
+        fresh->base = (uint8_t *)nanovec_aligned_alloc(NANOVEC_CACHE_LINE, chunk_cap);
+        if (NANOVEC_UNLIKELY(fresh->base == NULL)) {
+            nanovec_aligned_free(fresh);
+            return NULL;
+        }
+        fresh->capacity   = chunk_cap;
+        fresh->used       = 0U;
+        fresh->next       = hnsw->node_chunks;
+        hnsw->node_chunks = fresh;
+        chunk             = fresh;
     }
 
+    nanovec_hnsw_node_t *node = (nanovec_hnsw_node_t *)(chunk->base + chunk->used);
+    chunk->used           += bytes;
+    hnsw->total_node_bytes += bytes;
+
+    memset(node, 0, bytes);
     node->vid      = vid;
     node->level    = level;
     node->flags    = 0U;
@@ -77,6 +115,9 @@ static nanovec_hnsw_node_t *nanovec_hnsw_node_alloc(
         node->offsets[l] = off;
         node->counts[l]  = 0U;
         off              = (uint16_t)(off + nanovec_hnsw_max_degree(hnsw, l));
+    }
+    if (out_bytes != NULL) {
+        *out_bytes = bytes;
     }
     return node;
 }
@@ -283,12 +324,8 @@ void nanovec_hnsw_destroy(nanovec_hnsw_t *hnsw) {
         return;
     }
     if (hnsw->owns_mem) {
-        if (hnsw->nodes != NULL) {
-            for (uint32_t i = 0U; i < hnsw->node_count; ++i) {
-                nanovec_aligned_free(hnsw->nodes[i]);
-            }
-            nanovec_aligned_free(hnsw->nodes);
-        }
+        nanovec_hnsw_pool_destroy(hnsw);
+        nanovec_aligned_free(hnsw->nodes);
         nanovec_aligned_free(hnsw->vectors);
         nanovec_aligned_free(hnsw->tombstones);
         nanovec_aligned_free(hnsw->id_map);
@@ -441,15 +478,19 @@ nanovec_status_t nanovec_hnsw_register_node(
         }
     }
 
-    uint32_t             nid  = hnsw->node_count;
-    nanovec_hnsw_node_t *node = nanovec_hnsw_node_alloc(hnsw, vid, level);
+    uint32_t             nid        = hnsw->node_count;
+    size_t               node_bytes = 0U;
+    nanovec_hnsw_node_t *node       = nanovec_hnsw_node_alloc(hnsw, vid, level, &node_bytes);
     if (NANOVEC_UNLIKELY(node == NULL)) {
         return NANOVEC_ERR_OOM;
     }
 
     nanovec_status_t st = nanovec_hnsw_map_insert(hnsw, vid, nid);
     if (st != NANOVEC_SUCCESS) {
-        nanovec_aligned_free(node);
+        if (hnsw->node_chunks != NULL && hnsw->node_chunks->used >= node_bytes) {
+            hnsw->node_chunks->used -= node_bytes;
+            hnsw->total_node_bytes  -= node_bytes;
+        }
         return st;
     }
 
@@ -513,8 +554,8 @@ nanovec_status_t nanovec_hnsw_link_add(
         return NANOVEC_ERR_FULL;
     }
 
-    nbrs[deg]        = dst_id;
-    src->counts[level] = (uint16_t)(deg + 1U);
+    nbrs[deg]          = dst_id;
+    src->counts[level] = (uint8_t)(deg + 1U);
     return NANOVEC_SUCCESS;
 }
 
@@ -616,4 +657,48 @@ nanovec_status_t nanovec_hnsw_verify_topology(const nanovec_hnsw_t *hnsw) {
     }
 
     return NANOVEC_SUCCESS;
+}
+
+void nanovec_hnsw_prefetch_node(const nanovec_hnsw_t *hnsw, uint32_t node_id) {
+    if (NANOVEC_UNLIKELY(hnsw == NULL || node_id >= hnsw->node_count)) {
+        return;
+    }
+    const nanovec_hnsw_node_t *node = hnsw->nodes[node_id];
+    if (NANOVEC_LIKELY(node != NULL)) {
+        /* Cache line 0: 64-byte node header; cache line 1: layer-0 neighbors[0..15]. */
+        nanovec_prefetch_l1(node);
+        nanovec_prefetch_l1((const uint8_t *)node + NANOVEC_CACHE_LINE);
+    }
+    if (NANOVEC_LIKELY(hnsw->vectors != NULL)) {
+        const uint8_t *vec = hnsw->vectors + (size_t)node_id * hnsw->vec_stride_bytes;
+        nanovec_prefetch_l1(vec);
+        if (hnsw->vec_stride_bytes > NANOVEC_CACHE_LINE) {
+            nanovec_prefetch_l1(vec + NANOVEC_CACHE_LINE);
+        }
+    }
+}
+
+void nanovec_hnsw_layout_stats(
+    const nanovec_hnsw_t        *hnsw,
+    nanovec_hnsw_layout_stats_t *out_stats
+) {
+    if (out_stats == NULL) {
+        return;
+    }
+    memset(out_stats, 0, sizeof(*out_stats));
+    if (hnsw == NULL || !hnsw->initialized) {
+        return;
+    }
+
+    out_stats->node_header_bytes  = sizeof(nanovec_hnsw_node_t);
+    out_stats->level0_node_bytes  = nanovec_hnsw_node_bytes(hnsw->m, hnsw->m_max0, 0U);
+    out_stats->total_node_bytes   = hnsw->total_node_bytes;
+    out_stats->total_vector_bytes = (size_t)hnsw->node_count * hnsw->vec_stride_bytes;
+
+    const nanovec_hnsw_node_chunk_t *cur = hnsw->node_chunks;
+    while (cur != NULL) {
+        out_stats->pool_chunks++;
+        out_stats->pool_allocated_bytes += cur->capacity;
+        cur = cur->next;
+    }
 }

@@ -30,24 +30,45 @@ typedef struct nanovec_hnsw_params {
 } nanovec_hnsw_params_t;
 
 /*
- * Cache-optimized contiguous HNSW node layout:
- * Fixed 80-byte header followed immediately by flat per-layer neighbor ID arrays.
- * Every allocated node starts on a 64-byte cache-line boundary.
+ * Phase 58: Cache-optimized contiguous HNSW node layout:
+ * Fixed 64-byte (1 cache line) header followed immediately at offset 64 by flat
+ * 64-byte-aligned per-layer neighbor ID arrays. Every allocated node is 64B aligned
+ * and served from a contiguous chunked arena to maximize spatial locality.
  */
 typedef struct nanovec_hnsw_node {
-    uint64_t vid;
-    uint16_t level;
-    uint16_t flags;
-    uint32_t seq_lock;
-    uint16_t offsets[NANOVEC_HNSW_MAX_LEVELS];
-    uint16_t counts[NANOVEC_HNSW_MAX_LEVELS];
-    uint32_t neighbors[];
+    uint64_t vid;                              /* 0x00..0x07 */
+    uint16_t level;                            /* 0x08..0x09 */
+    uint16_t flags;                            /* 0x0A..0x0B */
+    uint32_t seq_lock;                         /* 0x0C..0x0F */
+    uint16_t offsets[NANOVEC_HNSW_MAX_LEVELS]; /* 0x10..0x2F */
+    uint8_t  counts[NANOVEC_HNSW_MAX_LEVELS];  /* 0x30..0x3F */
+    uint32_t neighbors[];                      /* 0x40.. (64B aligned!) */
 } nanovec_hnsw_node_t;
 
 NANOVEC_STATIC_ASSERT(
-    sizeof(nanovec_hnsw_node_t) == 80U,
-    "HNSW node header must be 80 bytes"
+    sizeof(nanovec_hnsw_node_t) == NANOVEC_CACHE_LINE,
+    "HNSW node header must fit in exactly 1 cache line (64 bytes)"
 );
+NANOVEC_STATIC_ASSERT(
+    offsetof(nanovec_hnsw_node_t, neighbors) == NANOVEC_CACHE_LINE,
+    "HNSW neighbors[] must start on a 64-byte cache-line boundary"
+);
+
+typedef struct nanovec_hnsw_node_chunk {
+    struct nanovec_hnsw_node_chunk *next;
+    size_t                          capacity;
+    size_t                          used;
+    uint8_t                        *base; /* 64-byte aligned contiguous backing storage */
+} nanovec_hnsw_node_chunk_t;
+
+typedef struct nanovec_hnsw_layout_stats {
+    size_t   node_header_bytes;
+    size_t   level0_node_bytes;
+    size_t   total_node_bytes;
+    size_t   total_vector_bytes;
+    size_t   pool_allocated_bytes;
+    uint32_t pool_chunks;
+} nanovec_hnsw_layout_stats_t;
 
 typedef struct nanovec_hnsw_id_slot {
     uint64_t vid;
@@ -74,12 +95,14 @@ typedef struct nanovec_hnsw {
     uint32_t                capacity;
     uint32_t                layer_counts[NANOVEC_HNSW_MAX_LEVELS];
 
-    uint8_t                *vectors;
-    nanovec_hnsw_node_t   **nodes;
-    uint8_t                *tombstones;
-    nanovec_hnsw_id_slot_t *id_map;
-    size_t                  id_map_cap;
-    size_t                  id_map_tombstones;
+    uint8_t                   *vectors;
+    nanovec_hnsw_node_t      **nodes;
+    nanovec_hnsw_node_chunk_t *node_chunks;
+    size_t                     total_node_bytes;
+    uint8_t                   *tombstones;
+    nanovec_hnsw_id_slot_t    *id_map;
+    size_t                     id_map_cap;
+    size_t                     id_map_tombstones;
 
     void                   *flat_graph_buf;
     bool                    owns_mem;
@@ -188,5 +211,12 @@ uint32_t nanovec_hnsw_find_node(const nanovec_hnsw_t *hnsw, nanovec_vid_t vid);
 bool     nanovec_hnsw_contains(const nanovec_hnsw_t *hnsw, nanovec_vid_t vid);
 
 nanovec_status_t nanovec_hnsw_verify_topology(const nanovec_hnsw_t *hnsw);
+
+/* Phase 58: Cache Prefetch & Memory Layout Telemetry */
+void nanovec_hnsw_prefetch_node(const nanovec_hnsw_t *hnsw, uint32_t node_id);
+void nanovec_hnsw_layout_stats(
+    const nanovec_hnsw_t        *hnsw,
+    nanovec_hnsw_layout_stats_t *out_stats
+);
 
 #endif /* NANOVEC_INDEX_HNSW_H */
