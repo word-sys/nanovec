@@ -174,54 +174,99 @@ static void nanovec_hnsw_set_neighbors_locked(
     nanovec_hnsw_node_unlock(node);
 }
 
+/*
+ * Phase 63: Concurrent-safe directed edge insertion with dynamic heuristic pruning.
+ * If src_id's neighbor list on `level` is already at M_max, re-runs HNSW heuristic
+ * neighbor selection over all (M_max + 1) candidates so the least diverse / occluded
+ * edge is pruned rather than naively dropping long-range bridge connections.
+ */
+nanovec_status_t nanovec_hnsw_connect_with_prune(
+    nanovec_hnsw_t *hnsw,
+    uint32_t        src_id,
+    uint32_t        dst_id,
+    uint16_t        level
+) {
+    if (NANOVEC_UNLIKELY(
+            hnsw == NULL || !hnsw->initialized || !hnsw->owns_mem || src_id == dst_id
+        )) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid hnsw_connect_with_prune args"
+        );
+    }
+
+    uint32_t ncnt = __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
+    if (NANOVEC_UNLIKELY(src_id >= ncnt || dst_id >= ncnt)) {
+        return NANOVEC_ERR_INVALID_ARG;
+    }
+
+    nanovec_hnsw_node_t       *src = __atomic_load_n(&hnsw->nodes[src_id], __ATOMIC_ACQUIRE);
+    const nanovec_hnsw_node_t *dst = __atomic_load_n(&hnsw->nodes[dst_id], __ATOMIC_ACQUIRE);
+    if (NANOVEC_UNLIKELY(src == NULL || dst == NULL || level > src->level || level > dst->level)) {
+        return NANOVEC_ERR_INVALID_ARG;
+    }
+
+    nanovec_math_init();
+
+    uint16_t  limit = nanovec_hnsw_max_degree(hnsw, level);
+    uint32_t *nbrs  = src->neighbors + src->offsets[level];
+
+    nanovec_hnsw_node_lock(src);
+
+    uint16_t deg = (uint16_t)src->counts[level];
+    for (uint16_t i = 0U; i < deg; ++i) {
+        if (nbrs[i] == dst_id) {
+            nanovec_hnsw_node_unlock(src);
+            return NANOVEC_SUCCESS; /* Already connected */
+        }
+    }
+
+    if (deg < limit) {
+        __atomic_store_n(&nbrs[deg], dst_id, __ATOMIC_RELAXED);
+        __atomic_store_n(&src->counts[level], (uint8_t)(deg + 1U), __ATOMIC_RELAXED);
+        nanovec_hnsw_node_unlock(src);
+        return NANOVEC_SUCCESS;
+    }
+
+    /*
+     * Degree saturated (deg == limit <= 254): collect all (deg + 1) candidates on stack
+     * and re-run heuristic neighbor selection with directional diversity.
+     */
+    nanovec_hnsw_candidate_t pool[256];
+    uint32_t                 pruned[256];
+    size_t                   pool_n = 0U;
+
+    for (uint16_t i = 0U; i < deg && pool_n < 255U; ++i) {
+        pool[pool_n].node_id  = nbrs[i];
+        pool[pool_n].distance = nanovec_hnsw_pair_dist(hnsw, src_id, nbrs[i]);
+        pool_n++;
+    }
+    pool[pool_n].node_id  = dst_id;
+    pool[pool_n].distance = nanovec_hnsw_pair_dist(hnsw, src_id, dst_id);
+    pool_n++;
+
+    uint16_t         pruned_n = 0U;
+    nanovec_status_t st       = nanovec_hnsw_select_neighbors_heuristic(
+        hnsw, src_id, pool, pool_n, limit, true, pruned, &pruned_n
+    );
+    if (st == NANOVEC_SUCCESS) {
+        for (uint16_t i = 0U; i < pruned_n; ++i) {
+            __atomic_store_n(&nbrs[i], pruned[i], __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&src->counts[level], (uint8_t)pruned_n, __ATOMIC_RELAXED);
+    }
+
+    nanovec_hnsw_node_unlock(src);
+    return st;
+}
+
 static void nanovec_hnsw_add_reverse_edge_safe(
     nanovec_hnsw_t *hnsw,
     uint32_t        nbr_id,
     uint32_t        new_id,
     uint16_t        level
 ) {
-    nanovec_hnsw_node_t *r = __atomic_load_n(&hnsw->nodes[nbr_id], __ATOMIC_ACQUIRE);
-    if (NANOVEC_UNLIKELY(r == NULL || level > r->level)) {
-        return;
-    }
-
-    uint16_t  limit = nanovec_hnsw_max_degree(hnsw, level);
-    uint32_t *dst   = r->neighbors + r->offsets[level];
-
-    nanovec_hnsw_node_lock(r);
-
-    uint16_t deg = (uint16_t)r->counts[level];
-    for (uint16_t i = 0U; i < deg; ++i) {
-        if (dst[i] == new_id) {
-            nanovec_hnsw_node_unlock(r);
-            return; /* Already connected */
-        }
-    }
-
-    if (deg < limit) {
-        __atomic_store_n(&dst[deg], new_id, __ATOMIC_RELAXED);
-        __atomic_store_n(&r->counts[level], (uint8_t)(deg + 1U), __ATOMIC_RELAXED);
-        nanovec_hnsw_node_unlock(r);
-        return;
-    }
-
-    /* Degree saturated: replace farthest neighbor if new_id is strictly closer. */
-    float    d_new     = nanovec_hnsw_pair_dist(hnsw, nbr_id, new_id);
-    float    worst_d   = d_new;
-    uint16_t worst_idx = limit;
-
-    for (uint16_t i = 0U; i < deg; ++i) {
-        float d = nanovec_hnsw_pair_dist(hnsw, nbr_id, dst[i]);
-        if (d > worst_d) {
-            worst_d   = d;
-            worst_idx = i;
-        }
-    }
-    if (worst_idx < deg) {
-        __atomic_store_n(&dst[worst_idx], new_id, __ATOMIC_RELAXED);
-    }
-
-    nanovec_hnsw_node_unlock(r);
+    (void)nanovec_hnsw_connect_with_prune(hnsw, nbr_id, new_id, level);
 }
 
 nanovec_status_t nanovec_hnsw_insert(

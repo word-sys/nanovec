@@ -762,6 +762,117 @@ static void test_hnsw_build_st_and_concurrent_mt(void) {
     free(queries);
 }
 
+static void test_hnsw_degree_saturation_and_dynamic_pruning(void) {
+    /*
+     * Case A & B: Direct geometric proof that saturation re-runs heuristic diversity
+     * pruning rather than naively evicting the farthest neighbor.
+     */
+    nanovec_hnsw_params_t p = nanovec_hnsw_params_default();
+    p.m      = 2U;
+    p.m_max0 = 2U;
+
+    nanovec_hnsw_t h;
+    CHECK(nanovec_hnsw_init(&h, 4U, NANOVEC_METRIC_L2, 8U, &p) == NANOVEC_SUCCESS);
+
+    const float pts[4][4] = {
+        { 0.0f, 0.0f, 0.0f, 0.0f}, /* 0: base */
+        { 1.0f, 0.0f, 0.0f, 0.0f}, /* 1: +X close (d=1.0) */
+        {-2.0f, 0.0f, 0.0f, 0.0f}, /* 2: -X bridge (d=4.0) */
+        { 1.1f, 0.0f, 0.0f, 0.0f}  /* 3: +X redundant (d=1.21, occluded by 1) */
+    };
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        CHECK(nanovec_hnsw_register_node(&h, (uint64_t)i, pts[i], 0U, NULL) == NANOVEC_SUCCESS);
+    }
+
+    /* Case A: Node 0 saturated with {1, 2}. Adding closer-but-redundant 3 must preserve {1, 2}. */
+    CHECK(nanovec_hnsw_connect_with_prune(&h, 0U, 1U, 0U) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_connect_with_prune(&h, 0U, 2U, 0U) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_connect_with_prune(&h, 0U, 3U, 0U) == NANOVEC_SUCCESS);
+    uint16_t        deg  = 0U;
+    const uint32_t *nbrs = nanovec_hnsw_node_neighbors(h.nodes[0], 0U, &deg);
+    CHECK(deg == 2U && nbrs[0] == 1U && nbrs[1] == 2U);
+    nanovec_hnsw_destroy(&h);
+
+    /* Case B: Node 0 saturated with redundant {1, 3}. Adding farther diverse 2 must evict 3 -> {1, 2}. */
+    CHECK(nanovec_hnsw_init(&h, 4U, NANOVEC_METRIC_L2, 8U, &p) == NANOVEC_SUCCESS);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        CHECK(nanovec_hnsw_register_node(&h, (uint64_t)i, pts[i], 0U, NULL) == NANOVEC_SUCCESS);
+    }
+    CHECK(nanovec_hnsw_connect_with_prune(&h, 0U, 1U, 0U) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_connect_with_prune(&h, 0U, 3U, 0U) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_connect_with_prune(&h, 0U, 2U, 0U) == NANOVEC_SUCCESS);
+    nbrs = nanovec_hnsw_node_neighbors(h.nodes[0], 0U, &deg);
+    CHECK(deg == 2U && nbrs[0] == 1U && nbrs[1] == 2U);
+
+    /* Invalid-arg checks. */
+    CHECK(nanovec_hnsw_connect_with_prune(&h, 0U, 0U, 0U) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_hnsw_connect_with_prune(&h, 0U, 1U, 1U) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_hnsw_connect_with_prune(NULL, 0U, 1U, 0U) == NANOVEC_ERR_INVALID_ARG);
+    nanovec_hnsw_destroy(&h);
+
+    /*
+     * Case C: Clustered multi-modal stress test with tight degree cap (M=6, m_max0=12)
+     * across 8 well-separated clusters (N=800): verifies heavy degree saturation triggers
+     * heuristic pruning while preserving inter-cluster bridges and high Recall@10.
+     */
+    const uint16_t dim = 16U;
+    const size_t   N   = 800U;
+    const size_t   Q   = 24U;
+    const uint32_t K   = 10U;
+
+    float    *vecs    = (float *)malloc(N * (size_t)dim * sizeof(float));
+    uint64_t *vids    = (uint64_t *)malloc(N * sizeof(uint64_t));
+    float    *queries = (float *)malloc(Q * (size_t)dim * sizeof(float));
+    CHECK(vecs != NULL && vids != NULL && queries != NULL);
+
+    uint64_t rng = 0x63635052554E45ULL;
+    for (size_t i = 0U; i < N; ++i) {
+        vids[i] = (uint64_t)i;
+        uint32_t c = (uint32_t)(i % 8U);
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t raw = (int32_t)(hnsw_test_rng(&rng) % 2001ULL) - 1000;
+            vecs[i * dim + d] = (float)raw * 0.002f + ((d == c) ? 10.0f : 0.0f);
+        }
+    }
+    for (size_t q = 0U; q < Q; ++q) {
+        uint32_t c = (uint32_t)(q % 8U);
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t raw = (int32_t)(hnsw_test_rng(&rng) % 2001ULL) - 1000;
+            queries[q * dim + d] = (float)raw * 0.002f + ((d == c) ? 10.0f : 0.0f);
+        }
+    }
+
+    nanovec_hnsw_params_t tp = nanovec_hnsw_params_default();
+    tp.m               = 6U;
+    tp.m_max0          = 12U;
+    tp.ef_construction = 80U;
+    tp.ef_search       = 48U;
+    tp.seed            = 0x630001ULL;
+
+    CHECK(nanovec_hnsw_init(&h, dim, NANOVEC_METRIC_L2, N, &tp) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_insert_batch_mt(&h, vids, vecs, N, 4U) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_verify_topology(&h) == NANOVEC_SUCCESS);
+
+    size_t hits = 0U;
+    for (size_t q = 0U; q < Q; ++q) {
+        nanovec_result_t truth[10], got[10];
+        size_t           tn = 0U, gn = 0U;
+        CHECK(nanovec_flat_search(
+                  queries + q * dim, vecs, vids, N, dim, NANOVEC_METRIC_L2, K, truth, &tn
+              ) == NANOVEC_SUCCESS);
+        CHECK(nanovec_hnsw_search(&h, queries + q * dim, K, 48U, got, &gn, NULL) == NANOVEC_SUCCESS);
+        CHECK(tn == K && gn == K);
+        hits += hnsw_count_hits(got, gn, truth, tn);
+    }
+    double recall = (double)hits / (double)(Q * K);
+    CHECK(recall >= 0.92);
+
+    nanovec_hnsw_destroy(&h);
+    free(vecs);
+    free(vids);
+    free(queries);
+}
+
 int main(void) {
     test_hnsw_init_and_params();
     test_hnsw_skiplist_topology_and_links();
@@ -771,6 +882,7 @@ int main(void) {
     test_hnsw_layer0_beam_search();
     test_hnsw_heuristic_neighbor_diversity();
     test_hnsw_build_st_and_concurrent_mt();
-    (void)printf("test_hnsw: Phase 56-62 HNSW topology, search & concurrent build PASSED\n");
+    test_hnsw_degree_saturation_and_dynamic_pruning();
+    (void)printf("test_hnsw: Phase 56-63 HNSW topology, search, build & pruning PASSED\n");
     return 0;
 }

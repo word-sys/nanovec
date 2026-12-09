@@ -391,4 +391,12 @@ nanovec_status_t nanovec_hnsw_insert_batch_mt(
     uint32_t             num_threads
 );
 
+/* Phase 63: Edge Degree Saturation & Dynamic Heuristic Neighbor List Pruning */
+nanovec_status_t nanovec_hnsw_connect_with_prune(
+    nanovec_hnsw_t *hnsw,
+    uint32_t        src_id,
+    uint32_t        dst_id,
+    uint16_t        level
+);
+
 #endif /* NANOVEC_INDEX_HNSW_H */
