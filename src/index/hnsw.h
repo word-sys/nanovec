@@ -439,4 +439,62 @@ nanovec_status_t nanovec_hnsw_get_vector_by_vid(
     void                 *out_vec
 );
 
+/* Phase 65: Contiguous Serialization of HNSW Graphs (.nvec / HSWG) */
+#define NANOVEC_HNSW_SER_MAGIC       0x47575348U /* "HSWG" little-endian */
+#define NANOVEC_HNSW_SER_VERSION     1U
+#define NANOVEC_HNSW_SER_HDR_SIZE    192U
+#define NANOVEC_HNSW_SER_HAS_VECTORS (1U << 0)
+
+typedef struct NANOVEC_PACKED nanovec_hnsw_ser_header {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t dim;
+    uint16_t metric;
+    uint16_t m;
+    uint16_t m_max0;
+    uint16_t flags;
+    uint32_t ef_construction;
+    uint32_t ef_search;
+    uint32_t entry_point;
+    int32_t  max_level;
+    uint32_t node_count;
+    uint32_t live_count;
+    uint64_t total_bytes;
+    uint64_t vectors_offset;
+    uint64_t tombstones_offset;
+    uint64_t node_offsets_offset;
+    uint64_t nodes_data_offset;
+    uint32_t payload_crc32;
+    uint32_t header_crc32;
+    uint64_t rng_state;
+    uint32_t layer_counts[NANOVEC_HNSW_MAX_LEVELS];
+    uint8_t  reserved[32];
+} nanovec_hnsw_ser_header_t;
+
+NANOVEC_STATIC_ASSERT(
+    sizeof(nanovec_hnsw_ser_header_t) == NANOVEC_HNSW_SER_HDR_SIZE,
+    "HNSW serialized header must be 192 bytes (3 cache lines)"
+);
+
+size_t nanovec_hnsw_serialized_size(const nanovec_hnsw_t *hnsw, bool include_vectors);
+
+nanovec_status_t nanovec_hnsw_serialize(
+    const nanovec_hnsw_t *hnsw,
+    bool                  include_vectors,
+    void                 *out_buf,
+    size_t                buf_cap,
+    size_t               *out_written
+);
+
+nanovec_status_t nanovec_hnsw_deserialize(
+    const void     *buf,
+    size_t          buf_size,
+    const void     *external_vectors,
+    size_t          external_vectors_bytes,
+    nanovec_hnsw_t *out_hnsw
+);
+
+nanovec_status_t nanovec_hnsw_save_nvec(const nanovec_hnsw_t *hnsw, const char *path);
+nanovec_status_t nanovec_hnsw_load_nvec(const char *path, nanovec_hnsw_t *out_hnsw);
+
 #endif /* NANOVEC_INDEX_HNSW_H */

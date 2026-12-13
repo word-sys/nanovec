@@ -1,14 +1,18 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 Barın Güzeldemirci */
 
+#include "core/alloc.h"
 #include "index/flat.h"
 #include "index/hnsw.h"
+#include "storage/checksum.h"
+#include "storage/format.h"
 
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CHECK(cond)                                                               \
     do {                                                                          \
@@ -1148,6 +1152,189 @@ static void test_hnsw_epoch_reclamation_and_concurrent_rw(void) {
     free(queries);
 }
 
+static void test_hnsw_contiguous_serialization_and_nvec(void) {
+    const uint16_t dim = 32U;
+    const size_t   N   = 600U;
+    const size_t   Q   = 16U;
+    const uint32_t K   = 10U;
+
+    float    *vecs    = (float *)malloc(N * (size_t)dim * sizeof(float));
+    uint64_t *vids    = (uint64_t *)malloc(N * sizeof(uint64_t));
+    float    *queries = (float *)malloc(Q * (size_t)dim * sizeof(float));
+    CHECK(vecs != NULL && vids != NULL && queries != NULL);
+
+    uint64_t rng = 0x656553455249414CULL;
+    for (size_t i = 0U; i < N; ++i) {
+        vids[i] = 80000ULL + (uint64_t)i * 7ULL;
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t raw = (int32_t)(hnsw_test_rng(&rng) % 2001ULL) - 1000;
+            vecs[i * dim + d] = (float)raw * 0.005f;
+        }
+    }
+    for (size_t q = 0U; q < Q; ++q) {
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t raw = (int32_t)(hnsw_test_rng(&rng) % 2001ULL) - 1000;
+            queries[q * dim + d] = (float)raw * 0.005f;
+        }
+    }
+
+    nanovec_hnsw_params_t p = nanovec_hnsw_params_default();
+    p.m               = 12U;
+    p.m_max0          = 24U;
+    p.ef_construction = 96U;
+    p.ef_search       = 48U;
+    p.seed            = 0x650001ULL;
+
+    nanovec_hnsw_t h;
+    CHECK(nanovec_hnsw_init(&h, dim, NANOVEC_METRIC_L2, 64U, &p) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_insert_batch_mt(&h, vids, vecs, N, 4U) == NANOVEC_SUCCESS);
+
+    /* Mark 50 nodes tombstoned directly in the bitset + live_count to test tombstone persistence. */
+    for (uint32_t i = 0U; i < 50U; ++i) {
+        uint32_t nid = i * 11U;
+        h.tombstones[nid >> 3] |= (uint8_t)(1U << (nid & 7U));
+        h.nodes[nid]->flags    |= NANOVEC_HNSW_NODE_FLAG_TOMBSTONE;
+        h.live_count--;
+    }
+    CHECK(h.live_count == N - 50U);
+
+    /* 1. Self-contained contiguous block (include_vectors = true). */
+    size_t sz_with_vecs = nanovec_hnsw_serialized_size(&h, true);
+    size_t sz_graph_only = nanovec_hnsw_serialized_size(&h, false);
+    CHECK(sz_with_vecs > sz_graph_only);
+    CHECK((sz_with_vecs % NANOVEC_CACHE_LINE) == 0U);
+    CHECK((sz_graph_only % NANOVEC_CACHE_LINE) == 0U);
+
+    uint8_t *buf = (uint8_t *)nanovec_aligned_alloc(NANOVEC_CACHE_LINE, sz_with_vecs);
+    CHECK(buf != NULL);
+    size_t written = 0U;
+    CHECK(nanovec_hnsw_serialize(&h, true, buf, sz_with_vecs, &written) == NANOVEC_SUCCESS);
+    CHECK(written == sz_with_vecs);
+
+    /* Inspect serialized header & 64B offsets. */
+    nanovec_hnsw_ser_header_t shdr;
+    memcpy(&shdr, buf, sizeof(shdr));
+    CHECK(nanovec_le32toh(shdr.magic) == NANOVEC_HNSW_SER_MAGIC);
+    CHECK(nanovec_le32toh(shdr.node_count) == N);
+    CHECK(nanovec_le32toh(shdr.live_count) == N - 50U);
+    CHECK((nanovec_le64toh(shdr.vectors_offset) % NANOVEC_CACHE_LINE) == 0U);
+    CHECK((nanovec_le64toh(shdr.tombstones_offset) % NANOVEC_CACHE_LINE) == 0U);
+    CHECK((nanovec_le64toh(shdr.node_offsets_offset) % NANOVEC_CACHE_LINE) == 0U);
+    CHECK((nanovec_le64toh(shdr.nodes_data_offset) % NANOVEC_CACHE_LINE) == 0U);
+
+    /* Deserialize and verify structural & search equivalence. */
+    nanovec_hnsw_t h2;
+    CHECK(nanovec_hnsw_deserialize(buf, written, NULL, 0U, &h2) == NANOVEC_SUCCESS);
+    CHECK(h2.node_count == h.node_count && h2.live_count == h.live_count);
+    CHECK(h2.entry_point == h.entry_point && h2.max_level == h.max_level);
+    CHECK(nanovec_hnsw_verify_topology(&h2) == NANOVEC_SUCCESS);
+
+    for (uint32_t i = 0U; i < 50U; ++i) {
+        CHECK(nanovec_hnsw_is_tombstone(&h2, i * 11U));
+    }
+
+    for (size_t q = 0U; q < Q; ++q) {
+        nanovec_result_t r1[10], r2[10];
+        size_t           n1 = 0U, n2 = 0U;
+        CHECK(nanovec_hnsw_search(&h, queries + q * dim, K, 48U, r1, &n1, NULL) == NANOVEC_SUCCESS);
+        CHECK(nanovec_hnsw_search(&h2, queries + q * dim, K, 48U, r2, &n2, NULL) == NANOVEC_SUCCESS);
+        CHECK(n1 == K && n2 == K);
+        for (size_t k = 0U; k < K; ++k) {
+            CHECK(r1[k].id == r2[k].id && r1[k].distance == r2[k].distance);
+        }
+    }
+
+    /* Post-deserialization incremental insert works cleanly. */
+    float extra_vec[32];
+    memset(extra_vec, 0, sizeof(extra_vec));
+    extra_vec[0] = 42.0f;
+    CHECK(nanovec_hnsw_insert(&h2, 999999ULL, extra_vec) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_contains(&h2, 999999ULL));
+    CHECK(nanovec_hnsw_verify_topology(&h2) == NANOVEC_SUCCESS);
+    nanovec_hnsw_destroy(&h2);
+
+    /* 2. Graph-only block + external vectors. */
+    uint8_t *gbuf = (uint8_t *)nanovec_aligned_alloc(NANOVEC_CACHE_LINE, sz_graph_only);
+    CHECK(gbuf != NULL);
+    size_t gwritten = 0U;
+    CHECK(nanovec_hnsw_serialize(&h, false, gbuf, sz_graph_only, &gwritten) == NANOVEC_SUCCESS);
+    CHECK(gwritten == sz_graph_only);
+
+    nanovec_hnsw_t h3;
+    CHECK(nanovec_hnsw_deserialize(gbuf, gwritten, NULL, 0U, &h3) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_hnsw_deserialize(
+              gbuf, gwritten, h.vectors, (size_t)h.node_count * h.vec_stride_bytes, &h3
+          ) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_verify_topology(&h3) == NANOVEC_SUCCESS);
+    nanovec_result_t r1[10], r3[10];
+    size_t           n1 = 0U, n3 = 0U;
+    CHECK(nanovec_hnsw_search(&h, queries, K, 48U, r1, &n1, NULL) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_search(&h3, queries, K, 48U, r3, &n3, NULL) == NANOVEC_SUCCESS);
+    for (size_t k = 0U; k < K; ++k) {
+        CHECK(r1[k].id == r3[k].id && r1[k].distance == r3[k].distance);
+    }
+    nanovec_hnsw_destroy(&h3);
+    nanovec_aligned_free(gbuf);
+
+    /* 3. Corruption detection checks (payload CRC, header CRC, magic, truncation). */
+    nanovec_hnsw_t bad_h;
+    CHECK(nanovec_hnsw_deserialize(buf, written - 1U, NULL, 0U, &bad_h) == NANOVEC_ERR_CORRUPT);
+    buf[written - 5U] ^= 0xFFU;
+    CHECK(nanovec_hnsw_deserialize(buf, written, NULL, 0U, &bad_h) == NANOVEC_ERR_CORRUPT);
+    buf[written - 5U] ^= 0xFFU;
+    buf[16] ^= 0x01U; /* Corrupt header field -> header CRC mismatch */
+    CHECK(nanovec_hnsw_deserialize(buf, written, NULL, 0U, &bad_h) == NANOVEC_ERR_CORRUPT);
+    buf[16] ^= 0x01U;
+    buf[0] ^= 0xFFU; /* Bad magic */
+    CHECK(nanovec_hnsw_deserialize(buf, written, NULL, 0U, &bad_h) == NANOVEC_ERR_CORRUPT);
+    nanovec_aligned_free(buf);
+
+    /* 4. Full .nvec file save/load round-trip. */
+    const char *nvec_path = "/tmp/nanovec_phase65_hnsw.nvec";
+    (void)unlink(nvec_path);
+    CHECK(nanovec_hnsw_save_nvec(&h, nvec_path) == NANOVEC_SUCCESS);
+
+    nanovec_hnsw_t h_file;
+    CHECK(nanovec_hnsw_load_nvec(nvec_path, &h_file) == NANOVEC_SUCCESS);
+    CHECK(h_file.node_count == h.node_count && h_file.live_count == h.live_count);
+    CHECK(nanovec_hnsw_verify_topology(&h_file) == NANOVEC_SUCCESS);
+    for (size_t q = 0U; q < Q; ++q) {
+        nanovec_result_t rf[10];
+        size_t           nf = 0U;
+        CHECK(nanovec_hnsw_search(&h, queries + q * dim, K, 48U, r1, &n1, NULL) == NANOVEC_SUCCESS);
+        CHECK(nanovec_hnsw_search(&h_file, queries + q * dim, K, 48U, rf, &nf, NULL) ==
+              NANOVEC_SUCCESS);
+        CHECK(n1 == K && nf == K);
+        for (size_t k = 0U; k < K; ++k) {
+            CHECK(r1[k].id == rf[k].id && r1[k].distance == rf[k].distance);
+        }
+    }
+    nanovec_hnsw_destroy(&h_file);
+    (void)unlink(nvec_path);
+    nanovec_hnsw_destroy(&h);
+
+    /* 5. Empty HNSW graph serialize/deserialize round-trip. */
+    nanovec_hnsw_t hempty, hempty2;
+    CHECK(nanovec_hnsw_init(&hempty, dim, NANOVEC_METRIC_COSINE, 16U, &p) == NANOVEC_SUCCESS);
+    size_t esz = nanovec_hnsw_serialized_size(&hempty, true);
+    CHECK(esz == NANOVEC_HNSW_SER_HDR_SIZE);
+    uint8_t *ebuf = (uint8_t *)nanovec_aligned_alloc(NANOVEC_CACHE_LINE, esz);
+    CHECK(ebuf != NULL);
+    CHECK(nanovec_hnsw_serialize(&hempty, true, ebuf, esz, &written) == NANOVEC_SUCCESS);
+    CHECK(written == esz);
+    CHECK(nanovec_hnsw_deserialize(ebuf, written, NULL, 0U, &hempty2) == NANOVEC_SUCCESS);
+    CHECK(hempty2.node_count == 0U && hempty2.entry_point == NANOVEC_HNSW_INVALID_NODE &&
+          hempty2.max_level == -1);
+    CHECK(nanovec_hnsw_verify_topology(&hempty2) == NANOVEC_SUCCESS);
+    nanovec_aligned_free(ebuf);
+    nanovec_hnsw_destroy(&hempty2);
+    nanovec_hnsw_destroy(&hempty);
+
+    free(vecs);
+    free(vids);
+    free(queries);
+}
+
 int main(void) {
     test_hnsw_init_and_params();
     test_hnsw_skiplist_topology_and_links();
@@ -1159,6 +1346,7 @@ int main(void) {
     test_hnsw_build_st_and_concurrent_mt();
     test_hnsw_degree_saturation_and_dynamic_pruning();
     test_hnsw_epoch_reclamation_and_concurrent_rw();
-    (void)printf("test_hnsw: Phase 56-64 HNSW topology, search, build & lock-free concurrency PASSED\n");
+    test_hnsw_contiguous_serialization_and_nvec();
+    (void)printf("test_hnsw: Phase 56-65 HNSW topology, concurrency & serialization PASSED\n");
     return 0;
 }
