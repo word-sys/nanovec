@@ -37,10 +37,117 @@ static inline size_t nanovec_hnsw_vec_stride(uint16_t dim, nanovec_metric_t metr
 static inline void nanovec_hnsw_set_tombstone(uint8_t *tombstones, uint32_t node_id, bool dead) {
     uint8_t mask = (uint8_t)(1U << (node_id & 7U));
     if (dead) {
-        tombstones[node_id >> 3] |= mask;
+        (void)__atomic_fetch_or(&tombstones[node_id >> 3], mask, __ATOMIC_RELEASE);
     } else {
-        tombstones[node_id >> 3] &= (uint8_t)(~mask);
+        (void)__atomic_fetch_and(
+            &tombstones[node_id >> 3], (uint8_t)(~mask), __ATOMIC_RELEASE
+        );
     }
+}
+
+static void nanovec_hnsw_retire_ptr_locked(nanovec_hnsw_t *hnsw, void *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    nanovec_hnsw_retired_t *r = (nanovec_hnsw_retired_t *)nanovec_aligned_alloc(
+        NANOVEC_CACHE_LINE, sizeof(nanovec_hnsw_retired_t)
+    );
+    if (NANOVEC_UNLIKELY(r == NULL)) {
+        /* If tiny metadata alloc fails, defer leak rather than UAF active readers. */
+        return;
+    }
+    r->ptr          = ptr;
+    r->retire_epoch = hnsw->gc_epoch;
+    r->next         = hnsw->retired_list;
+    hnsw->retired_list = r;
+    hnsw->retired_count++;
+}
+
+static size_t nanovec_hnsw_reclaim_locked(nanovec_hnsw_t *hnsw) {
+    if (hnsw->retired_list == NULL) {
+        return 0U;
+    }
+
+    uint32_t c0 = __atomic_load_n(&hnsw->epoch_readers[0], __ATOMIC_SEQ_CST);
+    uint32_t c1 = __atomic_load_n(&hnsw->epoch_readers[1], __ATOMIC_SEQ_CST);
+
+    size_t freed_count = 0U;
+    if (c0 == 0U && c1 == 0U) {
+        /* Quiescent state: zero active readers anywhere — safe to free all retired buffers. */
+        nanovec_hnsw_retired_t *cur = hnsw->retired_list;
+        hnsw->retired_list  = NULL;
+        hnsw->retired_count = 0U;
+        while (cur != NULL) {
+            nanovec_hnsw_retired_t *next = cur->next;
+            nanovec_aligned_free(cur->ptr);
+            nanovec_aligned_free(cur);
+            freed_count++;
+            cur = next;
+        }
+        return freed_count;
+    }
+
+    uint64_t e          = hnsw->gc_epoch;
+    uint32_t other_slot = (uint32_t)((e & 1ULL) ^ 1ULL);
+    uint32_t other_cnt  = (other_slot == 0U) ? c0 : c1;
+
+    if (other_cnt == 0U) {
+        /*
+         * All readers from previous epoch (< e) have drained; free buffers retired
+         * in epochs strictly before e, then advance gc_epoch to e + 1.
+         */
+        nanovec_hnsw_retired_t **pp = &hnsw->retired_list;
+        while (*pp != NULL) {
+            nanovec_hnsw_retired_t *cur = *pp;
+            if (cur->retire_epoch < e) {
+                *pp = cur->next;
+                hnsw->retired_count--;
+                nanovec_aligned_free(cur->ptr);
+                nanovec_aligned_free(cur);
+                freed_count++;
+            } else {
+                pp = &cur->next;
+            }
+        }
+        __atomic_store_n(&hnsw->gc_epoch, e + 1ULL, __ATOMIC_SEQ_CST);
+    }
+
+    return freed_count;
+}
+
+uint64_t nanovec_hnsw_read_enter(const nanovec_hnsw_t *hnsw) {
+    if (NANOVEC_UNLIKELY(hnsw == NULL)) {
+        return 0ULL;
+    }
+    nanovec_hnsw_t *mut = (nanovec_hnsw_t *)(uintptr_t)hnsw;
+    for (;;) {
+        uint64_t e    = __atomic_load_n(&mut->gc_epoch, __ATOMIC_ACQUIRE);
+        uint32_t slot = (uint32_t)(e & 1ULL);
+        __atomic_fetch_add(&mut->epoch_readers[slot], 1U, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&mut->gc_epoch, __ATOMIC_SEQ_CST) == e) {
+            return (uint64_t)slot;
+        }
+        __atomic_fetch_sub(&mut->epoch_readers[slot], 1U, __ATOMIC_RELEASE);
+    }
+}
+
+void nanovec_hnsw_read_exit(const nanovec_hnsw_t *hnsw, uint64_t token) {
+    if (NANOVEC_UNLIKELY(hnsw == NULL)) {
+        return;
+    }
+    nanovec_hnsw_t *mut  = (nanovec_hnsw_t *)(uintptr_t)hnsw;
+    uint32_t        slot = (uint32_t)(token & 1ULL);
+    __atomic_fetch_sub(&mut->epoch_readers[slot], 1U, __ATOMIC_RELEASE);
+}
+
+size_t nanovec_hnsw_reclaim(nanovec_hnsw_t *hnsw) {
+    if (NANOVEC_UNLIKELY(hnsw == NULL || !hnsw->initialized || !hnsw->lock_initialized)) {
+        return 0U;
+    }
+    (void)pthread_mutex_lock(&hnsw->global_lock);
+    size_t freed = nanovec_hnsw_reclaim_locked(hnsw);
+    (void)pthread_mutex_unlock(&hnsw->global_lock);
+    return freed;
 }
 
 size_t nanovec_hnsw_node_bytes(uint16_t m, uint16_t m_max0, uint16_t level) {
@@ -169,10 +276,16 @@ static nanovec_status_t nanovec_hnsw_map_rehash(nanovec_hnsw_t *hnsw, size_t min
         next[pos] = *src;
     }
 
-    nanovec_aligned_free(hnsw->id_map);
-    hnsw->id_map            = next;
-    hnsw->id_map_cap        = cap;
+    nanovec_hnsw_id_slot_t *old_map = hnsw->id_map;
+    uint32_t seq = __atomic_load_n(&hnsw->id_map_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&hnsw->id_map_seq, seq + 1U, __ATOMIC_RELEASE);
+    __atomic_store_n(&hnsw->id_map, next, __ATOMIC_RELEASE);
+    __atomic_store_n(&hnsw->id_map_cap, cap, __ATOMIC_RELEASE);
     hnsw->id_map_tombstones = 0U;
+    __atomic_store_n(&hnsw->id_map_seq, seq + 2U, __ATOMIC_RELEASE);
+
+    nanovec_hnsw_retire_ptr_locked(hnsw, old_map);
+    (void)nanovec_hnsw_reclaim_locked(hnsw);
     return NANOVEC_SUCCESS;
 }
 
@@ -203,9 +316,9 @@ static nanovec_status_t nanovec_hnsw_map_insert(
             if (dst->state == NANOVEC_HNSW_SLOT_TOMBSTONE) {
                 hnsw->id_map_tombstones--;
             }
-            dst->vid     = vid;
-            dst->node_id = node_id;
-            dst->state   = NANOVEC_HNSW_SLOT_OCCUPIED;
+            __atomic_store_n(&dst->vid, vid, __ATOMIC_RELAXED);
+            __atomic_store_n(&dst->node_id, node_id, __ATOMIC_RELAXED);
+            __atomic_store_n(&dst->state, (uint8_t)NANOVEC_HNSW_SLOT_OCCUPIED, __ATOMIC_RELEASE);
             return NANOVEC_SUCCESS;
         }
         if (s->state == NANOVEC_HNSW_SLOT_TOMBSTONE) {
@@ -218,6 +331,52 @@ static nanovec_status_t nanovec_hnsw_map_insert(
         pos = (pos + 1U) & mask;
     }
     return NANOVEC_ERR_INTERNAL;
+}
+
+static uint32_t nanovec_hnsw_map_find_concurrent(
+    const nanovec_hnsw_t *hnsw,
+    nanovec_vid_t         vid
+) {
+    const nanovec_hnsw_id_slot_t *map = NULL;
+    size_t                        cap = 0U;
+
+    for (;;) {
+        uint32_t s1 = __atomic_load_n(&hnsw->id_map_seq, __ATOMIC_ACQUIRE);
+        if ((s1 & 1U) != 0U) {
+            nanovec_hnsw_cpu_relax();
+            continue;
+        }
+        map = __atomic_load_n(&hnsw->id_map, __ATOMIC_ACQUIRE);
+        cap = __atomic_load_n(&hnsw->id_map_cap, __ATOMIC_ACQUIRE);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&hnsw->id_map_seq, __ATOMIC_RELAXED);
+        if (s1 == s2) {
+            break;
+        }
+    }
+
+    if (map == NULL || cap == 0U) {
+        return NANOVEC_HNSW_INVALID_NODE;
+    }
+
+    size_t mask = cap - 1U;
+    size_t pos  = (size_t)nanovec_hnsw_hash_u64(vid) & mask;
+    for (size_t step = 0U; step < cap; ++step) {
+        const nanovec_hnsw_id_slot_t *s     = &map[pos];
+        uint8_t                       state = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+        if (state == NANOVEC_HNSW_SLOT_EMPTY) {
+            return NANOVEC_HNSW_INVALID_NODE;
+        }
+        if (state == NANOVEC_HNSW_SLOT_OCCUPIED) {
+            uint64_t slot_vid = __atomic_load_n(&s->vid, __ATOMIC_RELAXED);
+            uint32_t slot_nid = __atomic_load_n(&s->node_id, __ATOMIC_RELAXED);
+            if (slot_vid == vid) {
+                return slot_nid;
+            }
+        }
+        pos = (pos + 1U) & mask;
+    }
+    return NANOVEC_HNSW_INVALID_NODE;
 }
 
 nanovec_status_t nanovec_hnsw_init(
@@ -329,6 +488,16 @@ void nanovec_hnsw_destroy(nanovec_hnsw_t *hnsw) {
     if (hnsw == NULL) {
         return;
     }
+    nanovec_hnsw_retired_t *cur = hnsw->retired_list;
+    while (cur != NULL) {
+        nanovec_hnsw_retired_t *next = cur->next;
+        nanovec_aligned_free(cur->ptr);
+        nanovec_aligned_free(cur);
+        cur = next;
+    }
+    hnsw->retired_list  = NULL;
+    hnsw->retired_count = 0U;
+
     if (hnsw->lock_initialized) {
         (void)pthread_mutex_destroy(&hnsw->global_lock);
         hnsw->lock_initialized = false;
@@ -347,13 +516,7 @@ void nanovec_hnsw_destroy(nanovec_hnsw_t *hnsw) {
     memset(hnsw, 0, sizeof(*hnsw));
 }
 
-nanovec_status_t nanovec_hnsw_reserve(nanovec_hnsw_t *hnsw, uint32_t min_capacity) {
-    if (NANOVEC_UNLIKELY(hnsw == NULL || !hnsw->initialized || !hnsw->owns_mem)) {
-        return (nanovec_status_t)nanovec_set_error(
-            NANOVEC_ERR_INVALID_ARG,
-            "invalid hnsw_reserve handle"
-        );
-    }
+static nanovec_status_t nanovec_hnsw_reserve_locked(nanovec_hnsw_t *hnsw, uint32_t min_capacity) {
     if (min_capacity <= hnsw->capacity) {
         return NANOVEC_SUCCESS;
     }
@@ -382,37 +545,62 @@ nanovec_status_t nanovec_hnsw_reserve(nanovec_hnsw_t *hnsw, uint32_t min_capacit
     size_t old_tomb_b = ((size_t)hnsw->node_count + 7U) / 8U;
     size_t new_tomb_b = nanovec_align_up((cap_sz + 7U) / 8U, NANOVEC_CACHE_LINE);
 
-    uint8_t *new_vecs = (uint8_t *)nanovec_aligned_realloc(
-        hnsw->vectors, old_vec_b, new_vec_b, NANOVEC_CACHE_LINE
+    uint8_t               *new_vecs  = (uint8_t *)nanovec_aligned_alloc(NANOVEC_CACHE_LINE, new_vec_b);
+    nanovec_hnsw_node_t  **new_nodes = (nanovec_hnsw_node_t **)nanovec_aligned_calloc(
+        NANOVEC_CACHE_LINE, 1U, new_ptr_b
     );
-    if (NANOVEC_UNLIKELY(new_vecs == NULL)) {
-        return NANOVEC_ERR_OOM;
-    }
-    hnsw->vectors = new_vecs;
+    uint8_t               *new_tombs = (uint8_t *)nanovec_aligned_calloc(
+        NANOVEC_CACHE_LINE, 1U, new_tomb_b
+    );
 
-    nanovec_hnsw_node_t **new_nodes = (nanovec_hnsw_node_t **)nanovec_aligned_realloc(
-        hnsw->nodes, old_ptr_b, new_ptr_b, NANOVEC_CACHE_LINE
-    );
-    if (NANOVEC_UNLIKELY(new_nodes == NULL)) {
+    if (NANOVEC_UNLIKELY(new_vecs == NULL || new_nodes == NULL || new_tombs == NULL)) {
+        nanovec_aligned_free(new_vecs);
+        nanovec_aligned_free(new_nodes);
+        nanovec_aligned_free(new_tombs);
         return NANOVEC_ERR_OOM;
     }
-    if (new_ptr_b > old_ptr_b) {
-        memset((uint8_t *)new_nodes + old_ptr_b, 0, new_ptr_b - old_ptr_b);
-    }
-    hnsw->nodes = new_nodes;
 
-    uint8_t *new_tombs = (uint8_t *)nanovec_aligned_realloc(
-        hnsw->tombstones, old_tomb_b, new_tomb_b, NANOVEC_CACHE_LINE
-    );
-    if (NANOVEC_UNLIKELY(new_tombs == NULL)) {
-        return NANOVEC_ERR_OOM;
+    if (old_vec_b > 0U && hnsw->vectors != NULL) {
+        memcpy(new_vecs, hnsw->vectors, old_vec_b);
     }
-    if (new_tomb_b > old_tomb_b) {
-        memset(new_tombs + old_tomb_b, 0, new_tomb_b - old_tomb_b);
+    if (old_ptr_b > 0U && hnsw->nodes != NULL) {
+        memcpy(new_nodes, hnsw->nodes, old_ptr_b);
     }
-    hnsw->tombstones = new_tombs;
-    hnsw->capacity   = new_cap;
+    if (old_tomb_b > 0U && hnsw->tombstones != NULL) {
+        memcpy(new_tombs, hnsw->tombstones, old_tomb_b);
+    }
+
+    uint8_t              *old_vecs  = hnsw->vectors;
+    nanovec_hnsw_node_t **old_nodes = hnsw->nodes;
+    uint8_t              *old_tombs = hnsw->tombstones;
+
+    __atomic_store_n(&hnsw->vectors, new_vecs, __ATOMIC_RELEASE);
+    __atomic_store_n(&hnsw->nodes, new_nodes, __ATOMIC_RELEASE);
+    __atomic_store_n(&hnsw->tombstones, new_tombs, __ATOMIC_RELEASE);
+    hnsw->capacity = new_cap;
+
+    /*
+     * Retire old buffers via epoch reclamation instead of freeing immediately,
+     * so concurrent lock-free readers holding old pointers never suffer UAF.
+     */
+    nanovec_hnsw_retire_ptr_locked(hnsw, old_vecs);
+    nanovec_hnsw_retire_ptr_locked(hnsw, old_nodes);
+    nanovec_hnsw_retire_ptr_locked(hnsw, old_tombs);
+    (void)nanovec_hnsw_reclaim_locked(hnsw);
     return NANOVEC_SUCCESS;
+}
+
+nanovec_status_t nanovec_hnsw_reserve(nanovec_hnsw_t *hnsw, uint32_t min_capacity) {
+    if (NANOVEC_UNLIKELY(hnsw == NULL || !hnsw->initialized || !hnsw->owns_mem)) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid hnsw_reserve handle"
+        );
+    }
+    (void)pthread_mutex_lock(&hnsw->global_lock);
+    nanovec_status_t st = nanovec_hnsw_reserve_locked(hnsw, min_capacity);
+    (void)pthread_mutex_unlock(&hnsw->global_lock);
+    return st;
 }
 
 static inline uint64_t nanovec_hnsw_splitmix64_mix(uint64_t z) {
@@ -488,7 +676,7 @@ nanovec_status_t nanovec_hnsw_register_node_deferred(
     }
 
     if (hnsw->node_count >= hnsw->capacity) {
-        nanovec_status_t st = nanovec_hnsw_reserve(hnsw, hnsw->node_count + 1U);
+        nanovec_status_t st = nanovec_hnsw_reserve_locked(hnsw, hnsw->node_count + 1U);
         if (st != NANOVEC_SUCCESS) {
             (void)pthread_mutex_unlock(&hnsw->global_lock);
             return st;
@@ -610,21 +798,25 @@ nanovec_status_t nanovec_hnsw_link_add(
         );
     }
 
-    uint16_t  deg   = 0U;
-    uint32_t *nbrs  = nanovec_hnsw_node_neighbors_mut(src, level, &deg);
     uint16_t  limit = nanovec_hnsw_max_degree(hnsw, level);
+    uint32_t *nbrs  = src->neighbors + src->offsets[level];
 
+    nanovec_hnsw_node_lock(src);
+    uint16_t deg = (uint16_t)src->counts[level];
     for (uint16_t i = 0U; i < deg; ++i) {
         if (nbrs[i] == dst_id) {
+            nanovec_hnsw_node_unlock(src);
             return NANOVEC_SUCCESS; /* Idempotent */
         }
     }
     if (deg >= limit) {
+        nanovec_hnsw_node_unlock(src);
         return NANOVEC_ERR_FULL;
     }
 
-    nbrs[deg]          = dst_id;
-    src->counts[level] = (uint8_t)(deg + 1U);
+    __atomic_store_n(&nbrs[deg], dst_id, __ATOMIC_RELAXED);
+    __atomic_store_n(&src->counts[level], (uint8_t)(deg + 1U), __ATOMIC_RELAXED);
+    nanovec_hnsw_node_unlock(src);
     return NANOVEC_SUCCESS;
 }
 
@@ -645,12 +837,59 @@ uint32_t nanovec_hnsw_find_node(const nanovec_hnsw_t *hnsw, nanovec_vid_t vid) {
     if (NANOVEC_UNLIKELY(hnsw == NULL || !hnsw->initialized)) {
         return NANOVEC_HNSW_INVALID_NODE;
     }
-    const nanovec_hnsw_id_slot_t *s = nanovec_hnsw_map_find(hnsw, vid);
-    return (s != NULL) ? s->node_id : NANOVEC_HNSW_INVALID_NODE;
+    uint64_t rtok = nanovec_hnsw_read_enter(hnsw);
+    uint32_t nid  = nanovec_hnsw_map_find_concurrent(hnsw, vid);
+    nanovec_hnsw_read_exit(hnsw, rtok);
+    return nid;
 }
 
 bool nanovec_hnsw_contains(const nanovec_hnsw_t *hnsw, nanovec_vid_t vid) {
     return nanovec_hnsw_find_node(hnsw, vid) != NANOVEC_HNSW_INVALID_NODE;
+}
+
+uint32_t nanovec_hnsw_node_count(const nanovec_hnsw_t *hnsw) {
+    if (NANOVEC_UNLIKELY(hnsw == NULL || !hnsw->initialized)) {
+        return 0U;
+    }
+    return __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
+}
+
+uint32_t nanovec_hnsw_live_count(const nanovec_hnsw_t *hnsw) {
+    if (NANOVEC_UNLIKELY(hnsw == NULL || !hnsw->initialized)) {
+        return 0U;
+    }
+    return __atomic_load_n(&hnsw->live_count, __ATOMIC_ACQUIRE);
+}
+
+nanovec_status_t nanovec_hnsw_get_vector_by_vid(
+    const nanovec_hnsw_t *hnsw,
+    nanovec_vid_t         vid,
+    void                 *out_vec
+) {
+    if (NANOVEC_UNLIKELY(hnsw == NULL || !hnsw->initialized || out_vec == NULL)) {
+        return (nanovec_status_t)nanovec_set_error(
+            NANOVEC_ERR_INVALID_ARG,
+            "invalid hnsw_get_vector_by_vid args"
+        );
+    }
+
+    uint64_t rtok = nanovec_hnsw_read_enter(hnsw);
+    uint32_t nid  = nanovec_hnsw_map_find_concurrent(hnsw, vid);
+    if (nid == NANOVEC_HNSW_INVALID_NODE) {
+        nanovec_hnsw_read_exit(hnsw, rtok);
+        return NANOVEC_ERR_NOT_FOUND;
+    }
+
+    uint32_t       ncnt = __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
+    const uint8_t *vecs = __atomic_load_n(&hnsw->vectors, __ATOMIC_ACQUIRE);
+    if (NANOVEC_UNLIKELY(nid >= ncnt || vecs == NULL)) {
+        nanovec_hnsw_read_exit(hnsw, rtok);
+        return NANOVEC_ERR_NOT_FOUND;
+    }
+
+    memcpy(out_vec, vecs + (size_t)nid * hnsw->vec_stride_bytes, hnsw->vec_stride_bytes);
+    nanovec_hnsw_read_exit(hnsw, rtok);
+    return NANOVEC_SUCCESS;
 }
 
 nanovec_status_t nanovec_hnsw_verify_topology(const nanovec_hnsw_t *hnsw) {

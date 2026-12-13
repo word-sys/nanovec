@@ -5,6 +5,7 @@
 #include "index/hnsw.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -873,6 +874,280 @@ static void test_hnsw_degree_saturation_and_dynamic_pruning(void) {
     free(queries);
 }
 
+typedef struct hnsw_rw_writer_arg {
+    nanovec_hnsw_t *hnsw;
+    const float    *vecs;
+    const uint64_t *vids;
+    uint16_t        dim;
+    size_t          start;
+    size_t          count;
+    nanovec_status_t status;
+} hnsw_rw_writer_arg_t;
+
+typedef struct hnsw_rw_reader_arg {
+    const nanovec_hnsw_t *hnsw;
+    const float          *vecs;
+    const uint64_t       *vids;
+    const float          *queries;
+    uint16_t              dim;
+    size_t                num_queries;
+    size_t                total_n;
+    uint64_t              base_vid;
+    int                  *writers_done;
+    size_t                searches_run;
+    size_t                lookups_run;
+    nanovec_status_t      status;
+} hnsw_rw_reader_arg_t;
+
+static void *hnsw_rw_writer_main(void *arg) {
+    hnsw_rw_writer_arg_t *w = (hnsw_rw_writer_arg_t *)arg;
+    for (size_t i = 0U; i < w->count; ++i) {
+        size_t           idx = w->start + i;
+        nanovec_status_t st  = nanovec_hnsw_insert(
+            w->hnsw, w->vids[idx], w->vecs + idx * (size_t)w->dim
+        );
+        if (st != NANOVEC_SUCCESS) {
+            w->status = st;
+            return NULL;
+        }
+    }
+    w->status = NANOVEC_SUCCESS;
+    return NULL;
+}
+
+static void *hnsw_rw_reader_main(void *arg) {
+    hnsw_rw_reader_arg_t *r = (hnsw_rw_reader_arg_t *)arg;
+    nanovec_result_t      res[10];
+    float                 fetched[32];
+    uint32_t              prev_count = 0U;
+
+    for (size_t iter = 0U;; ++iter) {
+        uint32_t cur_count = nanovec_hnsw_node_count(r->hnsw);
+        if (cur_count < prev_count) {
+            r->status = NANOVEC_ERR_CORRUPT;
+            return NULL;
+        }
+        prev_count = cur_count;
+
+        const float *q  = r->queries + (iter % r->num_queries) * (size_t)r->dim;
+        size_t       gn = 0U;
+        nanovec_status_t st = nanovec_hnsw_search(r->hnsw, q, 10U, 48U, res, &gn, NULL);
+        if (st != NANOVEC_SUCCESS) {
+            r->status = st;
+            return NULL;
+        }
+        for (size_t k = 0U; k < gn; ++k) {
+            if (res[k].id < r->base_vid ||
+                res[k].id >= r->base_vid + (uint64_t)r->total_n * 3ULL ||
+                !isfinite(res[k].distance) || res[k].distance < 0.0f) {
+                r->status = NANOVEC_ERR_CORRUPT;
+                return NULL;
+            }
+            if (k > 0U && res[k - 1U].distance > res[k].distance) {
+                r->status = NANOVEC_ERR_CORRUPT;
+                return NULL;
+            }
+        }
+        r->searches_run++;
+
+        /* Concurrent lock-free VID lookup & vector read across growing id_map and vectors. */
+        size_t   probe_idx = (iter * 17U) % r->total_n;
+        uint64_t probe_vid = r->vids[probe_idx];
+        if (nanovec_hnsw_contains(r->hnsw, probe_vid)) {
+            st = nanovec_hnsw_get_vector_by_vid(r->hnsw, probe_vid, fetched);
+            if (st != NANOVEC_SUCCESS ||
+                memcmp(fetched, r->vecs + probe_idx * (size_t)r->dim, (size_t)r->dim * sizeof(float)) != 0) {
+                r->status = NANOVEC_ERR_CORRUPT;
+                return NULL;
+            }
+        }
+        r->lookups_run++;
+
+        if (__atomic_load_n(r->writers_done, __ATOMIC_ACQUIRE) != 0 && iter >= 64U) {
+            break;
+        }
+    }
+
+    r->status = NANOVEC_SUCCESS;
+    return NULL;
+}
+
+static void test_hnsw_epoch_reclamation_and_concurrent_rw(void) {
+    /* 1. Direct EBR pinning test: retired buffers stay alive until pinned reader exits. */
+    const uint16_t dim = 16U;
+    nanovec_hnsw_params_t p = nanovec_hnsw_params_default();
+    p.m               = 8U;
+    p.m_max0          = 16U;
+    p.ef_construction = 48U;
+    p.ef_search       = 32U;
+    p.seed            = 0x640001ULL;
+
+    nanovec_hnsw_t h;
+    CHECK(nanovec_hnsw_init(&h, dim, NANOVEC_METRIC_L2, 8U, &p) == NANOVEC_SUCCESS);
+
+    float vec[16];
+    memset(vec, 0, sizeof(vec));
+    for (uint32_t i = 0U; i < 8U; ++i) {
+        vec[0] = (float)i;
+        CHECK(nanovec_hnsw_insert(&h, 100ULL + (uint64_t)i, vec) == NANOVEC_SUCCESS);
+    }
+
+    const uint8_t *pinned_vecs = h.vectors;
+    uint64_t       tok         = nanovec_hnsw_read_enter(&h);
+
+    /* Insert 120 more nodes, forcing 8->16->32->64->128 reserve()s and map rehashes. */
+    for (uint32_t i = 8U; i < 128U; ++i) {
+        vec[0] = (float)i;
+        CHECK(nanovec_hnsw_insert(&h, 100ULL + (uint64_t)i, vec) == NANOVEC_SUCCESS);
+    }
+    CHECK(h.vectors != pinned_vecs);
+    CHECK(h.retired_count > 0U);
+    /* Pinned reader can still safely read node 5's vector from the retired old buffer. */
+    float v5 = 0.0f;
+    memcpy(&v5, pinned_vecs + 5U * h.vec_stride_bytes, sizeof(float));
+    CHECK(fabsf(v5 - 5.0f) < 1e-6f);
+
+    nanovec_hnsw_read_exit(&h, tok);
+    size_t freed = nanovec_hnsw_reclaim(&h);
+    CHECK(freed > 0U && h.retired_count == 0U && h.retired_list == NULL);
+    nanovec_hnsw_destroy(&h);
+
+    /* 2. Full concurrent 2-writer + 4-reader stress test with dynamic growth from cap=8. */
+    const uint16_t rw_dim  = 32U;
+    const size_t   N       = 1600U;
+    const size_t   Q       = 24U;
+    const uint32_t K       = 10U;
+    const uint64_t base_v  = 50000ULL;
+
+    float    *vecs    = (float *)malloc(N * (size_t)rw_dim * sizeof(float));
+    uint64_t *vids    = (uint64_t *)malloc(N * sizeof(uint64_t));
+    float    *queries = (float *)malloc(Q * (size_t)rw_dim * sizeof(float));
+    CHECK(vecs != NULL && vids != NULL && queries != NULL);
+
+    uint64_t rng = 0x64644C4F434B4652ULL;
+    for (size_t i = 0U; i < N; ++i) {
+        vids[i] = base_v + (uint64_t)i * 3ULL;
+        for (uint16_t d = 0U; d < rw_dim; ++d) {
+            int32_t raw = (int32_t)(hnsw_test_rng(&rng) % 2001ULL) - 1000;
+            vecs[i * rw_dim + d] = (float)raw * 0.005f;
+        }
+    }
+    for (size_t q = 0U; q < Q; ++q) {
+        for (uint16_t d = 0U; d < rw_dim; ++d) {
+            int32_t raw = (int32_t)(hnsw_test_rng(&rng) % 2001ULL) - 1000;
+            queries[q * rw_dim + d] = (float)raw * 0.005f;
+        }
+    }
+
+    nanovec_hnsw_params_t rwp = nanovec_hnsw_params_default();
+    rwp.m               = 16U;
+    rwp.m_max0          = 32U;
+    rwp.ef_construction = 96U;
+    rwp.ef_search       = 48U;
+    rwp.seed            = 0x645257ULL;
+
+    /* Deliberately tiny initial_capacity=8 to trigger live reallocations during search. */
+    CHECK(nanovec_hnsw_init(&h, rw_dim, NANOVEC_METRIC_L2, 8U, &rwp) == NANOVEC_SUCCESS);
+    /* Seed 1st node so readers immediately start traversing a live non-empty graph. */
+    CHECK(nanovec_hnsw_insert(&h, vids[0], vecs) == NANOVEC_SUCCESS);
+
+    int                  writers_done = 0;
+    hnsw_rw_writer_arg_t writers[2];
+    pthread_t            wthreads[2];
+    size_t               rem = N - 1U;
+    size_t               w0  = rem / 2U;
+
+    writers[0].hnsw   = &h;
+    writers[0].vecs   = vecs;
+    writers[0].vids   = vids;
+    writers[0].dim    = rw_dim;
+    writers[0].start  = 1U;
+    writers[0].count  = w0;
+    writers[0].status = NANOVEC_SUCCESS;
+
+    writers[1].hnsw   = &h;
+    writers[1].vecs   = vecs;
+    writers[1].vids   = vids;
+    writers[1].dim    = rw_dim;
+    writers[1].start  = 1U + w0;
+    writers[1].count  = rem - w0;
+    writers[1].status = NANOVEC_SUCCESS;
+
+    hnsw_rw_reader_arg_t readers[4];
+    pthread_t            rthreads[4];
+    for (int r = 0; r < 4; ++r) {
+        readers[r].hnsw         = &h;
+        readers[r].vecs         = vecs;
+        readers[r].vids         = vids;
+        readers[r].queries      = queries;
+        readers[r].dim          = rw_dim;
+        readers[r].num_queries  = Q;
+        readers[r].total_n      = N;
+        readers[r].base_vid     = base_v;
+        readers[r].writers_done = &writers_done;
+        readers[r].searches_run = 0U;
+        readers[r].lookups_run  = 0U;
+        readers[r].status       = NANOVEC_SUCCESS;
+        CHECK(pthread_create(&rthreads[r], NULL, hnsw_rw_reader_main, &readers[r]) == 0);
+    }
+    for (int w = 0; w < 2; ++w) {
+        CHECK(pthread_create(&wthreads[w], NULL, hnsw_rw_writer_main, &writers[w]) == 0);
+    }
+
+    for (int w = 0; w < 2; ++w) {
+        CHECK(pthread_join(wthreads[w], NULL) == 0);
+        CHECK(writers[w].status == NANOVEC_SUCCESS);
+    }
+    __atomic_store_n(&writers_done, 1, __ATOMIC_RELEASE);
+
+    size_t total_searches = 0U;
+    for (int r = 0; r < 4; ++r) {
+        CHECK(pthread_join(rthreads[r], NULL) == 0);
+        CHECK(readers[r].status == NANOVEC_SUCCESS);
+        CHECK(readers[r].searches_run > 0U && readers[r].lookups_run > 0U);
+        total_searches += readers[r].searches_run;
+    }
+
+    /* Reclaim any remaining retired growth buffers once readers finish. */
+    (void)nanovec_hnsw_reclaim(&h);
+    CHECK(h.retired_count == 0U && h.retired_list == NULL);
+    CHECK(nanovec_hnsw_node_count(&h) == N && nanovec_hnsw_live_count(&h) == N);
+    CHECK(nanovec_hnsw_verify_topology(&h) == NANOVEC_SUCCESS);
+
+    /* Verify every vector and check final Recall@10 >= 95%. */
+    float fetched[32];
+    for (size_t i = 0U; i < N; ++i) {
+        CHECK(nanovec_hnsw_get_vector_by_vid(&h, vids[i], fetched) == NANOVEC_SUCCESS);
+        CHECK(memcmp(fetched, vecs + i * rw_dim, (size_t)rw_dim * sizeof(float)) == 0);
+    }
+    CHECK(nanovec_hnsw_get_vector_by_vid(&h, 99999999ULL, fetched) == NANOVEC_ERR_NOT_FOUND);
+
+    size_t hits = 0U;
+    for (size_t q = 0U; q < Q; ++q) {
+        nanovec_result_t truth[10], got[10];
+        size_t           tn = 0U, gn = 0U;
+        CHECK(nanovec_flat_search(
+                  queries + q * rw_dim, vecs, vids, N, rw_dim, NANOVEC_METRIC_L2, K, truth, &tn
+              ) == NANOVEC_SUCCESS);
+        CHECK(nanovec_hnsw_search(&h, queries + q * rw_dim, K, 64U, got, &gn, NULL) ==
+              NANOVEC_SUCCESS);
+        CHECK(tn == K && gn == K);
+        hits += hnsw_count_hits(got, gn, truth, tn);
+    }
+    double recall = (double)hits / (double)(Q * K);
+    CHECK(recall >= 0.95);
+
+    (void)printf(
+        "  [HNSW-LockFree RW] 2W+4R cap=8->%u | %zu live searches | Recall@%u=%.1f%%\n",
+        h.capacity, total_searches, K, recall * 100.0
+    );
+
+    nanovec_hnsw_destroy(&h);
+    free(vecs);
+    free(vids);
+    free(queries);
+}
+
 int main(void) {
     test_hnsw_init_and_params();
     test_hnsw_skiplist_topology_and_links();
@@ -883,6 +1158,7 @@ int main(void) {
     test_hnsw_heuristic_neighbor_diversity();
     test_hnsw_build_st_and_concurrent_mt();
     test_hnsw_degree_saturation_and_dynamic_pruning();
-    (void)printf("test_hnsw: Phase 56-63 HNSW topology, search, build & pruning PASSED\n");
+    test_hnsw_epoch_reclamation_and_concurrent_rw();
+    (void)printf("test_hnsw: Phase 56-64 HNSW topology, search, build & lock-free concurrency PASSED\n");
     return 0;
 }

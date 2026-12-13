@@ -44,8 +44,9 @@ nanovec_status_t nanovec_hnsw_select_neighbors_heuristic(
     if (out_count != NULL) {
         *out_count = 0U;
     }
+    uint32_t ncnt = (hnsw != NULL) ? __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE) : 0U;
     if (NANOVEC_UNLIKELY(
-            hnsw == NULL || !hnsw->initialized || base_id >= hnsw->node_count ||
+            hnsw == NULL || !hnsw->initialized || base_id >= ncnt ||
             out_count == NULL || (max_neighbors > 0U && cand_count > 0U &&
                                   (candidates == NULL || out_selected == NULL))
         )) {
@@ -92,7 +93,7 @@ nanovec_status_t nanovec_hnsw_select_neighbors_heuristic(
     size_t work_n = 0U;
     for (size_t i = 0U; i < cand_count; ++i) {
         uint32_t nid = candidates[i].node_id;
-        if (nid == base_id || nid >= hnsw->node_count) {
+        if (nid == base_id || nid >= ncnt) {
             continue;
         }
         work[work_n++] = candidates[i];
@@ -195,14 +196,19 @@ nanovec_status_t nanovec_hnsw_connect_with_prune(
         );
     }
 
-    uint32_t ncnt = __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
-    if (NANOVEC_UNLIKELY(src_id >= ncnt || dst_id >= ncnt)) {
+    uint64_t rtok = nanovec_hnsw_read_enter(hnsw);
+
+    uint32_t                    ncnt  = __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
+    nanovec_hnsw_node_t *const *nodes = __atomic_load_n(&hnsw->nodes, __ATOMIC_ACQUIRE);
+    if (NANOVEC_UNLIKELY(nodes == NULL || src_id >= ncnt || dst_id >= ncnt)) {
+        nanovec_hnsw_read_exit(hnsw, rtok);
         return NANOVEC_ERR_INVALID_ARG;
     }
 
-    nanovec_hnsw_node_t       *src = __atomic_load_n(&hnsw->nodes[src_id], __ATOMIC_ACQUIRE);
-    const nanovec_hnsw_node_t *dst = __atomic_load_n(&hnsw->nodes[dst_id], __ATOMIC_ACQUIRE);
+    nanovec_hnsw_node_t       *src = __atomic_load_n(&nodes[src_id], __ATOMIC_ACQUIRE);
+    const nanovec_hnsw_node_t *dst = __atomic_load_n(&nodes[dst_id], __ATOMIC_ACQUIRE);
     if (NANOVEC_UNLIKELY(src == NULL || dst == NULL || level > src->level || level > dst->level)) {
+        nanovec_hnsw_read_exit(hnsw, rtok);
         return NANOVEC_ERR_INVALID_ARG;
     }
 
@@ -217,6 +223,7 @@ nanovec_status_t nanovec_hnsw_connect_with_prune(
     for (uint16_t i = 0U; i < deg; ++i) {
         if (nbrs[i] == dst_id) {
             nanovec_hnsw_node_unlock(src);
+            nanovec_hnsw_read_exit(hnsw, rtok);
             return NANOVEC_SUCCESS; /* Already connected */
         }
     }
@@ -225,6 +232,7 @@ nanovec_status_t nanovec_hnsw_connect_with_prune(
         __atomic_store_n(&nbrs[deg], dst_id, __ATOMIC_RELAXED);
         __atomic_store_n(&src->counts[level], (uint8_t)(deg + 1U), __ATOMIC_RELAXED);
         nanovec_hnsw_node_unlock(src);
+        nanovec_hnsw_read_exit(hnsw, rtok);
         return NANOVEC_SUCCESS;
     }
 
@@ -257,6 +265,7 @@ nanovec_status_t nanovec_hnsw_connect_with_prune(
     }
 
     nanovec_hnsw_node_unlock(src);
+    nanovec_hnsw_read_exit(hnsw, rtok);
     return st;
 }
 
@@ -302,6 +311,9 @@ nanovec_status_t nanovec_hnsw_insert(
         return NANOVEC_SUCCESS;
     }
 
+    /* Phase 1 & 2 execute inside an epoch-guarded read region so concurrent reserves are safe. */
+    uint64_t rtok = nanovec_hnsw_read_enter(hnsw);
+
     /* Phase 1: Greedy single-path descent from old_max_level down to new_level + 1. */
     uint32_t curr      = old_ep;
     float    curr_dist = nanovec_hnsw_node_dist(hnsw, vec, curr);
@@ -326,6 +338,7 @@ nanovec_status_t nanovec_hnsw_insert(
             nanovec_align_up((size_t)ef_c * sizeof(nanovec_hnsw_candidate_t), NANOVEC_CACHE_LINE)
         );
         if (NANOVEC_UNLIKELY(cands == NULL)) {
+            nanovec_hnsw_read_exit(hnsw, rtok);
             return NANOVEC_ERR_OOM;
         }
         heap_cands = true;
@@ -359,7 +372,13 @@ nanovec_status_t nanovec_hnsw_insert(
         }
 
         /* Step A: Write new_id's neighbor list under its own seq_lock. */
-        nanovec_hnsw_node_t *new_node = __atomic_load_n(&hnsw->nodes[new_id], __ATOMIC_ACQUIRE);
+        nanovec_hnsw_node_t *const *nodes = __atomic_load_n(&hnsw->nodes, __ATOMIC_ACQUIRE);
+        nanovec_hnsw_node_t        *new_node =
+            (nodes != NULL) ? __atomic_load_n(&nodes[new_id], __ATOMIC_ACQUIRE) : NULL;
+        if (NANOVEC_UNLIKELY(new_node == NULL)) {
+            st = NANOVEC_ERR_CORRUPT;
+            break;
+        }
         nanovec_hnsw_set_neighbors_locked(new_node, (uint16_t)l, selected, sel_n);
 
         /* Step B: Connect each selected neighbor back to new_id one lock at a time (deadlock-free). */
@@ -371,6 +390,7 @@ nanovec_status_t nanovec_hnsw_insert(
     if (heap_cands) {
         nanovec_aligned_free(cands);
     }
+    nanovec_hnsw_read_exit(hnsw, rtok);
 
     /* Phase 3: Promote global entry_point only AFTER new_id is linked on all its layers. */
     if (st == NANOVEC_SUCCESS && (int32_t)new_level > old_max_level) {
@@ -531,5 +551,6 @@ nanovec_status_t nanovec_hnsw_insert_batch_mt(
             return workers[t].status;
         }
     }
+    (void)nanovec_hnsw_reclaim(hnsw);
     return NANOVEC_SUCCESS;
 }

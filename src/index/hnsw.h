@@ -79,6 +79,12 @@ typedef struct nanovec_hnsw_id_slot {
     uint8_t  _pad[3];
 } nanovec_hnsw_id_slot_t;
 
+typedef struct nanovec_hnsw_retired {
+    struct nanovec_hnsw_retired *next;
+    void                        *ptr;
+    uint64_t                     retire_epoch;
+} nanovec_hnsw_retired_t;
+
 typedef struct nanovec_hnsw {
     uint16_t                dim;
     nanovec_metric_t        metric;
@@ -108,6 +114,11 @@ typedef struct nanovec_hnsw {
 
     void                   *flat_graph_buf;
     pthread_mutex_t         global_lock;
+    uint64_t                gc_epoch;
+    uint32_t                epoch_readers[2];
+    uint32_t                id_map_seq;
+    nanovec_hnsw_retired_t *retired_list;
+    size_t                  retired_count;
     bool                    lock_initialized;
     bool                    owns_mem;
     bool                    initialized;
@@ -221,17 +232,34 @@ static inline uint16_t nanovec_hnsw_read_neighbors_seq(
 }
 
 static inline bool nanovec_hnsw_is_tombstone(const nanovec_hnsw_t *hnsw, uint32_t node_id) {
-    if (hnsw == NULL || hnsw->tombstones == NULL || node_id >= hnsw->node_count) {
+    if (NANOVEC_UNLIKELY(hnsw == NULL)) {
         return false;
     }
-    return ((hnsw->tombstones[node_id >> 3] >> (node_id & 7U)) & 1U) != 0U;
+    uint32_t ncnt = __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
+    if (NANOVEC_UNLIKELY(node_id >= ncnt)) {
+        return false;
+    }
+    const uint8_t *tombs = __atomic_load_n(&hnsw->tombstones, __ATOMIC_ACQUIRE);
+    if (NANOVEC_UNLIKELY(tombs == NULL)) {
+        return false;
+    }
+    uint8_t byte = __atomic_load_n(&tombs[node_id >> 3], __ATOMIC_RELAXED);
+    return ((byte >> (node_id & 7U)) & 1U) != 0U;
 }
 
 static inline const void *nanovec_hnsw_get_vector(const nanovec_hnsw_t *hnsw, uint32_t node_id) {
-    if (NANOVEC_UNLIKELY(hnsw == NULL || hnsw->vectors == NULL || node_id >= hnsw->node_count)) {
+    if (NANOVEC_UNLIKELY(hnsw == NULL)) {
         return NULL;
     }
-    return hnsw->vectors + (size_t)node_id * hnsw->vec_stride_bytes;
+    uint32_t ncnt = __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
+    if (NANOVEC_UNLIKELY(node_id >= ncnt)) {
+        return NULL;
+    }
+    const uint8_t *vecs = __atomic_load_n(&hnsw->vectors, __ATOMIC_ACQUIRE);
+    if (NANOVEC_UNLIKELY(vecs == NULL)) {
+        return NULL;
+    }
+    return vecs + (size_t)node_id * hnsw->vec_stride_bytes;
 }
 
 size_t nanovec_hnsw_node_bytes(uint16_t m, uint16_t m_max0, uint16_t level);
@@ -397,6 +425,18 @@ nanovec_status_t nanovec_hnsw_connect_with_prune(
     uint32_t        src_id,
     uint32_t        dst_id,
     uint16_t        level
+);
+
+/* Phase 64: Lock-Free Read Traversal Concurrency & Epoch-Based Reclamation */
+uint64_t         nanovec_hnsw_read_enter(const nanovec_hnsw_t *hnsw);
+void             nanovec_hnsw_read_exit(const nanovec_hnsw_t *hnsw, uint64_t token);
+size_t           nanovec_hnsw_reclaim(nanovec_hnsw_t *hnsw);
+uint32_t         nanovec_hnsw_node_count(const nanovec_hnsw_t *hnsw);
+uint32_t         nanovec_hnsw_live_count(const nanovec_hnsw_t *hnsw);
+nanovec_status_t nanovec_hnsw_get_vector_by_vid(
+    const nanovec_hnsw_t *hnsw,
+    nanovec_vid_t         vid,
+    void                 *out_vec
 );
 
 #endif /* NANOVEC_INDEX_HNSW_H */
