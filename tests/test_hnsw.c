@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(cond)                                                               \
@@ -1335,6 +1336,340 @@ static void test_hnsw_contiguous_serialization_and_nvec(void) {
     free(queries);
 }
 
+typedef struct hnsw_overlay_reader_ctx {
+    const nanovec_hnsw_t   *hnsw;
+    const float            *queries;
+    size_t                  query_count;
+    uint16_t                dim;
+    uint32_t                top_k;
+    uint32_t                ef_search;
+    const nanovec_result_t *ref_results;
+    uint32_t                iters;
+    pthread_t               thread;
+    nanovec_status_t        status;
+} hnsw_overlay_reader_ctx_t;
+
+static void *hnsw_overlay_reader_main(void *arg) {
+    hnsw_overlay_reader_ctx_t *ctx = (hnsw_overlay_reader_ctx_t *)arg;
+    nanovec_result_t           res[10];
+    for (uint32_t it = 0U; it < ctx->iters; ++it) {
+        size_t q = (size_t)it % ctx->query_count;
+        size_t n = 0U;
+        nanovec_status_t st = nanovec_hnsw_search(
+            ctx->hnsw,
+            ctx->queries + q * (size_t)ctx->dim,
+            ctx->top_k,
+            ctx->ef_search,
+            res,
+            &n,
+            NULL
+        );
+        if (st != NANOVEC_SUCCESS || n != (size_t)ctx->top_k) {
+            ctx->status = (st != NANOVEC_SUCCESS) ? st : NANOVEC_ERR_CORRUPT;
+            return NULL;
+        }
+        const nanovec_result_t *ref = ctx->ref_results + q * (size_t)ctx->top_k;
+        for (size_t k = 0U; k < (size_t)ctx->top_k; ++k) {
+            if (res[k].id != ref[k].id || res[k].distance != ref[k].distance) {
+                ctx->status = NANOVEC_ERR_CORRUPT;
+                return NULL;
+            }
+        }
+    }
+    ctx->status = NANOVEC_SUCCESS;
+    return NULL;
+}
+
+static double hnsw_elapsed_us(const struct timespec *t0, const struct timespec *t1) {
+    double ds = (double)(t1->tv_sec - t0->tv_sec) * 1e6;
+    double dn = (double)(t1->tv_nsec - t0->tv_nsec) * 1e-3;
+    return ds + dn;
+}
+
+static void test_hnsw_zero_copy_mmap_overlay(void) {
+    const uint16_t dim = 32U;
+    const size_t   N   = 2000U;
+    const size_t   Q   = 24U;
+    const uint32_t K   = 10U;
+
+    float    *vecs    = (float *)malloc(N * (size_t)dim * sizeof(float));
+    uint64_t *vids    = (uint64_t *)malloc(N * sizeof(uint64_t));
+    float    *queries = (float *)malloc(Q * (size_t)dim * sizeof(float));
+    CHECK(vecs != NULL && vids != NULL && queries != NULL);
+
+    uint64_t rng = 0x66664D4D41504F56ULL;
+    for (size_t i = 0U; i < N; ++i) {
+        vids[i] = 100000ULL + (uint64_t)i * 5ULL;
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t raw = (int32_t)(hnsw_test_rng(&rng) % 2001ULL) - 1000;
+            vecs[i * dim + d] = (float)raw * 0.005f;
+        }
+    }
+    for (size_t q = 0U; q < Q; ++q) {
+        for (uint16_t d = 0U; d < dim; ++d) {
+            int32_t raw = (int32_t)(hnsw_test_rng(&rng) % 2001ULL) - 1000;
+            queries[q * dim + d] = (float)raw * 0.005f;
+        }
+    }
+
+    nanovec_hnsw_params_t p = nanovec_hnsw_params_default();
+    p.m               = 16U;
+    p.m_max0          = 32U;
+    p.ef_construction = 96U;
+    p.ef_search       = 64U;
+    p.seed            = 0x660001ULL;
+
+    nanovec_hnsw_t h;
+    CHECK(nanovec_hnsw_init(&h, dim, NANOVEC_METRIC_L2, 64U, &p) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_insert_batch_mt(&h, vids, vecs, N, 4U) == NANOVEC_SUCCESS);
+
+    /* Tombstone 80 nodes to verify zero-copy tombstone bitset overlay. */
+    for (uint32_t i = 0U; i < 80U; ++i) {
+        uint32_t nid = i * 23U;
+        h.tombstones[nid >> 3] |= (uint8_t)(1U << (nid & 7U));
+        h.nodes[nid]->flags    |= NANOVEC_HNSW_NODE_FLAG_TOMBSTONE;
+        h.live_count--;
+    }
+    CHECK(h.live_count == N - 80U);
+
+    /* Record baseline search results & stats across all Q queries. */
+    nanovec_result_t            *ref_res   = (nanovec_result_t *)malloc(Q * K * sizeof(*ref_res));
+    nanovec_hnsw_search_stats_t *ref_stats =
+        (nanovec_hnsw_search_stats_t *)malloc(Q * sizeof(*ref_stats));
+    CHECK(ref_res != NULL && ref_stats != NULL);
+    for (size_t q = 0U; q < Q; ++q) {
+        size_t n = 0U;
+        CHECK(nanovec_hnsw_search(
+                  &h, queries + q * dim, K, 64U, ref_res + q * K, &n, &ref_stats[q]
+              ) == NANOVEC_SUCCESS);
+        CHECK(n == K);
+    }
+
+    const char *nvec_path = "/tmp/nanovec_phase66_hnsw.nvec";
+    (void)unlink(nvec_path);
+    CHECK(nanovec_hnsw_save_nvec(&h, nvec_path) == NANOVEC_SUCCESS);
+
+    /* 1. Time zero-copy open_mmap + 1st search (fast path verify_payload_crc=false). */
+    nanovec_hnsw_t  h_mmap;
+    nanovec_result_t first_res[10];
+    size_t           first_n = 0U;
+    struct timespec  t0, t1, t2;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+    CHECK(nanovec_hnsw_open_mmap(nvec_path, false, &h_mmap) == NANOVEC_SUCCESS);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+    CHECK(nanovec_hnsw_search(&h_mmap, queries, K, 64U, first_res, &first_n, NULL) ==
+          NANOVEC_SUCCESS);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t2) == 0);
+
+    double open_us      = hnsw_elapsed_us(&t0, &t1);
+    double open_srch_us = hnsw_elapsed_us(&t0, &t2);
+    (void)printf(
+        "  [HNSW-ZeroCopy mmap] N=%zu dim=%u M=%u | open=%.1f us | open+1st_search=%.1f us\n",
+        N, (unsigned)dim, (unsigned)p.m, open_us, open_srch_us
+    );
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    CHECK(open_us < 1000.0 && open_srch_us < 1000.0);
+#endif
+    CHECK(first_n == K);
+    for (size_t k = 0U; k < K; ++k) {
+        CHECK(first_res[k].id == ref_res[k].id && first_res[k].distance == ref_res[k].distance);
+    }
+
+    /* 2. Zero-copy ownership & alignment invariants. */
+    CHECK(nanovec_hnsw_is_overlaid(&h_mmap));
+    CHECK(!h_mmap.owns_mem && h_mmap.owns_mmap && h_mmap.initialized);
+    CHECK(h_mmap.nodes == NULL && h_mmap.node_chunks == NULL && h_mmap.id_map == NULL);
+    CHECK(h_mmap.node_count == h.node_count && h_mmap.live_count == h.live_count);
+    CHECK(h_mmap.entry_point == h.entry_point && h_mmap.max_level == h.max_level);
+
+    const uint8_t *mstart = h_mmap.mmap_handle.base;
+    const uint8_t *mend   = mstart + h_mmap.mmap_handle.mapped_len;
+    CHECK((const uint8_t *)h_mmap.vectors >= mstart && (const uint8_t *)h_mmap.vectors < mend);
+    CHECK((const uint8_t *)h_mmap.tombstones >= mstart && (const uint8_t *)h_mmap.tombstones < mend);
+    CHECK((const uint8_t *)h_mmap.flat_graph_buf >= mstart &&
+          (const uint8_t *)h_mmap.flat_graph_buf < mend);
+    CHECK(((uintptr_t)h_mmap.vectors & (NANOVEC_CACHE_LINE - 1U)) == 0U);
+    CHECK(((uintptr_t)h_mmap.tombstones & (NANOVEC_CACHE_LINE - 1U)) == 0U);
+    CHECK(((uintptr_t)h_mmap.flat_graph_buf & (NANOVEC_CACHE_LINE - 1U)) == 0U);
+
+    for (uint32_t i = 0U; i < h_mmap.node_count; ++i) {
+        const nanovec_hnsw_node_t *nd = nanovec_hnsw_get_node(&h_mmap, i);
+        CHECK(nd != NULL);
+        CHECK(((uintptr_t)nd & (NANOVEC_CACHE_LINE - 1U)) == 0U);
+        CHECK((const uint8_t *)nd >= mstart && (const uint8_t *)nd < mend);
+    }
+
+    /* 3. Bit-for-bit search parity, stats parity, topology verify, tombstones, VID lookup. */
+    CHECK(nanovec_hnsw_verify_topology(&h_mmap) == NANOVEC_SUCCESS);
+    for (size_t q = 0U; q < Q; ++q) {
+        nanovec_result_t            res[10];
+        nanovec_hnsw_search_stats_t st;
+        size_t                      n = 0U;
+        CHECK(nanovec_hnsw_search(&h_mmap, queries + q * dim, K, 64U, res, &n, &st) ==
+              NANOVEC_SUCCESS);
+        CHECK(n == K);
+        CHECK(st.upper_hops == ref_stats[q].upper_hops &&
+              st.layer0_hops == ref_stats[q].layer0_hops &&
+              st.dist_evals == ref_stats[q].dist_evals);
+        for (size_t k = 0U; k < K; ++k) {
+            CHECK(res[k].id == ref_res[q * K + k].id &&
+                  res[k].distance == ref_res[q * K + k].distance);
+        }
+    }
+
+    for (uint32_t i = 0U; i < 80U; ++i) {
+        uint32_t nid      = i * 23U;
+        uint64_t dead_vid = h.nodes[nid]->vid;
+        CHECK(nanovec_hnsw_is_tombstone(&h_mmap, nid));
+        CHECK(!nanovec_hnsw_contains(&h_mmap, dead_vid));
+        CHECK(nanovec_hnsw_find_node(&h_mmap, dead_vid) == NANOVEC_HNSW_INVALID_NODE);
+    }
+    float       fetched[32];
+    uint64_t    live_vid = h.nodes[1]->vid;
+    const void *live_vec = nanovec_hnsw_get_vector(&h, 1U);
+    CHECK(live_vec != NULL);
+    CHECK(nanovec_hnsw_contains(&h_mmap, live_vid));
+    CHECK(nanovec_hnsw_find_node(&h_mmap, live_vid) == 1U);
+    CHECK(nanovec_hnsw_get_vector_by_vid(&h_mmap, live_vid, fetched) == NANOVEC_SUCCESS);
+    CHECK(memcmp(fetched, live_vec, (size_t)dim * sizeof(float)) == 0);
+    CHECK(!nanovec_hnsw_contains(&h_mmap, 0xDEADBEEFULL));
+    CHECK(nanovec_hnsw_get_vector_by_vid(&h_mmap, 0xDEADBEEFULL, fetched) == NANOVEC_ERR_NOT_FOUND);
+
+    /* 4. Read-only mutation guards must reject writes on overlaid handle. */
+    CHECK(nanovec_hnsw_insert(&h_mmap, 777777ULL, vecs) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_hnsw_reserve(&h_mmap, 4096U) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_hnsw_link_add(&h_mmap, 0U, 1U, 0U) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_hnsw_connect_with_prune(&h_mmap, 0U, 1U, 0U) == NANOVEC_ERR_INVALID_ARG);
+    CHECK(nanovec_hnsw_insert_batch_mt(&h_mmap, vids, vecs, 1U, 2U) == NANOVEC_ERR_INVALID_ARG);
+
+    /* 5. Concurrent multi-threaded read stress on overlaid mmap handle. */
+    hnsw_overlay_reader_ctx_t readers[4];
+    for (int t = 0; t < 4; ++t) {
+        readers[t].hnsw        = &h_mmap;
+        readers[t].queries     = queries;
+        readers[t].query_count = Q;
+        readers[t].dim         = dim;
+        readers[t].top_k       = K;
+        readers[t].ef_search   = 64U;
+        readers[t].ref_results = ref_res;
+        readers[t].iters       = 64U;
+        readers[t].status      = NANOVEC_ERR_INTERNAL;
+        CHECK(pthread_create(&readers[t].thread, NULL, hnsw_overlay_reader_main, &readers[t]) == 0);
+    }
+    for (int t = 0; t < 4; ++t) {
+        CHECK(pthread_join(readers[t].thread, NULL) == 0);
+        CHECK(readers[t].status == NANOVEC_SUCCESS);
+    }
+
+    nanovec_hnsw_destroy(&h_mmap);
+    CHECK(!h_mmap.initialized && h_mmap.mmap_handle.base == NULL);
+
+    /* 6. Caller-owned mmap attachment (both verify_payload_crc=false and true). */
+    nanovec_mmap_t map;
+    CHECK(nanovec_mmap_open_nvec(nvec_path, NULL, 0U, true, false, &map) == NANOVEC_SUCCESS);
+    for (int vpass = 0; vpass < 2; ++vpass) {
+        nanovec_hnsw_t h_att;
+        CHECK(nanovec_hnsw_attach_mmap(&map, vpass != 0, &h_att) == NANOVEC_SUCCESS);
+        CHECK(nanovec_hnsw_is_overlaid(&h_att) && !h_att.owns_mmap && !h_att.owns_mem);
+        nanovec_result_t r_att[10];
+        size_t           n_att = 0U;
+        CHECK(nanovec_hnsw_search(&h_att, queries, K, 64U, r_att, &n_att, NULL) == NANOVEC_SUCCESS);
+        CHECK(n_att == K);
+        for (size_t k = 0U; k < K; ++k) {
+            CHECK(r_att[k].id == ref_res[k].id && r_att[k].distance == ref_res[k].distance);
+        }
+        nanovec_hnsw_destroy(&h_att);
+        CHECK(map.base != NULL); /* Caller retains ownership of map. */
+    }
+    CHECK(nanovec_mmap_close(&map) == NANOVEC_SUCCESS);
+
+    /* 7. Self-contained HSWG buffer overlay + alignment & corruption checks. */
+    size_t   s_sz = nanovec_hnsw_serialized_size(&h, true);
+    uint8_t *sbuf = (uint8_t *)nanovec_aligned_alloc(NANOVEC_CACHE_LINE, s_sz + 64U);
+    CHECK(sbuf != NULL);
+    size_t written = 0U;
+    CHECK(nanovec_hnsw_serialize(&h, true, sbuf, s_sz, &written) == NANOVEC_SUCCESS);
+    CHECK(written == s_sz);
+
+    /* Misaligned buffer must be rejected. */
+    memmove(sbuf + 1U, sbuf, s_sz);
+    nanovec_hnsw_t h_ov;
+    CHECK(nanovec_hnsw_overlay(sbuf + 1U, s_sz, NULL, 0U, false, &h_ov) == NANOVEC_ERR_INVALID_ARG);
+    memmove(sbuf, sbuf + 1U, s_sz);
+
+    CHECK(nanovec_hnsw_overlay(sbuf, s_sz, NULL, 0U, true, &h_ov) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_is_overlaid(&h_ov) && !h_ov.owns_mmap && !h_ov.owns_mem);
+    CHECK(nanovec_hnsw_verify_topology(&h_ov) == NANOVEC_SUCCESS);
+    nanovec_result_t r_ov[10];
+    size_t           n_ov = 0U;
+    CHECK(nanovec_hnsw_search(&h_ov, queries, K, 64U, r_ov, &n_ov, NULL) == NANOVEC_SUCCESS);
+    CHECK(n_ov == K);
+    for (size_t k = 0U; k < K; ++k) {
+        CHECK(r_ov[k].id == ref_res[k].id && r_ov[k].distance == ref_res[k].distance);
+    }
+    nanovec_hnsw_destroy(&h_ov);
+
+    /* Payload corruption detected when verify_payload_crc=true. */
+    sbuf[s_sz - 5U] ^= 0x5AU;
+    CHECK(nanovec_hnsw_overlay(sbuf, s_sz, NULL, 0U, true, &h_ov) == NANOVEC_ERR_CORRUPT);
+    sbuf[s_sz - 5U] ^= 0x5AU;
+
+    /* Header corruption detected even when verify_payload_crc=false. */
+    sbuf[16] ^= 0x01U;
+    CHECK(nanovec_hnsw_overlay(sbuf, s_sz, NULL, 0U, false, &h_ov) == NANOVEC_ERR_CORRUPT);
+    sbuf[16] ^= 0x01U;
+
+    /* Out-of-bounds entry_point offset caught in O(1) even with verify_payload_crc=false. */
+    nanovec_hnsw_ser_header_t shdr;
+    memcpy(&shdr, sbuf, sizeof(shdr));
+    size_t    offs_pos = (size_t)nanovec_le64toh(shdr.node_offsets_offset);
+    uint64_t *off_tbl  = (uint64_t *)(void *)(sbuf + offs_pos);
+    uint64_t  saved_ep_off = off_tbl[h.entry_point];
+    off_tbl[h.entry_point] = nanovec_htole64((uint64_t)s_sz + 128ULL);
+    CHECK(nanovec_hnsw_overlay(sbuf, s_sz, NULL, 0U, false, &h_ov) == NANOVEC_ERR_CORRUPT);
+    off_tbl[h.entry_point] = saved_ep_off;
+    nanovec_aligned_free(sbuf);
+
+    /* Corrupt .nvec file header rejected by open_mmap. */
+    const char *bad_path = "/tmp/nanovec_phase66_bad.nvec";
+    (void)unlink(bad_path);
+    CHECK(nanovec_hnsw_save_nvec(&h, bad_path) == NANOVEC_SUCCESS);
+    FILE *fp = fopen(bad_path, "r+b");
+    CHECK(fp != NULL);
+    uint8_t zero_byte = 0U;
+    CHECK(fseek(fp, 0L, SEEK_SET) == 0);
+    CHECK(fwrite(&zero_byte, 1U, 1U, fp) == 1U);
+    CHECK(fclose(fp) == 0);
+    CHECK(nanovec_hnsw_open_mmap(bad_path, false, &h_ov) == NANOVEC_ERR_CORRUPT);
+    (void)unlink(bad_path);
+
+    /* 8. Empty graph .nvec zero-copy open_mmap round-trip. */
+    const char *empty_path = "/tmp/nanovec_phase66_empty.nvec";
+    (void)unlink(empty_path);
+    nanovec_hnsw_t hempty, hempty_mmap;
+    CHECK(nanovec_hnsw_init(&hempty, dim, NANOVEC_METRIC_COSINE, 16U, &p) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_save_nvec(&hempty, empty_path) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_open_mmap(empty_path, true, &hempty_mmap) == NANOVEC_SUCCESS);
+    CHECK(nanovec_hnsw_is_overlaid(&hempty_mmap) && hempty_mmap.node_count == 0U &&
+          hempty_mmap.entry_point == NANOVEC_HNSW_INVALID_NODE && hempty_mmap.max_level == -1);
+    CHECK(nanovec_hnsw_verify_topology(&hempty_mmap) == NANOVEC_SUCCESS);
+    size_t empty_n = 1U;
+    CHECK(nanovec_hnsw_search(&hempty_mmap, queries, K, 64U, first_res, &empty_n, NULL) ==
+          NANOVEC_SUCCESS);
+    CHECK(empty_n == 0U);
+    nanovec_hnsw_destroy(&hempty_mmap);
+    nanovec_hnsw_destroy(&hempty);
+    (void)unlink(empty_path);
+
+    (void)unlink(nvec_path);
+    nanovec_hnsw_destroy(&h);
+    free(ref_res);
+    free(ref_stats);
+    free(vecs);
+    free(vids);
+    free(queries);
+}
+
 int main(void) {
     test_hnsw_init_and_params();
     test_hnsw_skiplist_topology_and_links();
@@ -1347,6 +1682,7 @@ int main(void) {
     test_hnsw_degree_saturation_and_dynamic_pruning();
     test_hnsw_epoch_reclamation_and_concurrent_rw();
     test_hnsw_contiguous_serialization_and_nvec();
-    (void)printf("test_hnsw: Phase 56-65 HNSW topology, concurrency & serialization PASSED\n");
+    test_hnsw_zero_copy_mmap_overlay();
+    (void)printf("test_hnsw: Phase 56-66 HNSW topology, concurrency, serialization & mmap overlay PASSED\n");
     return 0;
 }

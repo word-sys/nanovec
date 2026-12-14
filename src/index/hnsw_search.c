@@ -56,13 +56,8 @@ uint32_t nanovec_hnsw_greedy_layer(
 
     uint64_t rtok = nanovec_hnsw_read_enter(hnsw);
 
-    uint32_t                   ncnt  = __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
-    nanovec_hnsw_node_t *const *nodes = __atomic_load_n(&hnsw->nodes, __ATOMIC_ACQUIRE);
-    if (NANOVEC_UNLIKELY(nodes == NULL || entry_id >= ncnt)) {
-        nanovec_hnsw_read_exit(hnsw, rtok);
-        return NANOVEC_HNSW_INVALID_NODE;
-    }
-    const nanovec_hnsw_node_t *ep_node = __atomic_load_n(&nodes[entry_id], __ATOMIC_ACQUIRE);
+    uint32_t                   ncnt    = __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
+    const nanovec_hnsw_node_t *ep_node = nanovec_hnsw_get_node(hnsw, entry_id);
     if (NANOVEC_UNLIKELY(ep_node == NULL || level > ep_node->level)) {
         nanovec_hnsw_read_exit(hnsw, rtok);
         return NANOVEC_HNSW_INVALID_NODE;
@@ -76,17 +71,17 @@ uint32_t nanovec_hnsw_greedy_layer(
     uint32_t nbr_buf[256];
 
     for (;;) {
-        ncnt  = __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
-        nodes = __atomic_load_n(&hnsw->nodes, __ATOMIC_ACQUIRE);
-        if (NANOVEC_UNLIKELY(nodes == NULL || curr >= ncnt)) {
-            break;
-        }
-        const nanovec_hnsw_node_t *node = __atomic_load_n(&nodes[curr], __ATOMIC_ACQUIRE);
+        ncnt = __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
+        const nanovec_hnsw_node_t *node = nanovec_hnsw_get_node(hnsw, curr);
         if (NANOVEC_UNLIKELY(node == NULL || level > node->level)) {
             break;
         }
 
-        uint16_t       deg  = nanovec_hnsw_read_neighbors_seq(node, level, nbr_buf, 256U);
+        uint16_t max_d = nanovec_hnsw_max_degree(hnsw, level);
+        if (max_d > 256U) {
+            max_d = 256U;
+        }
+        uint16_t       deg  = nanovec_hnsw_read_neighbors_seq(node, level, nbr_buf, max_d);
         uint32_t       next = curr;
         const uint8_t *vecs = __atomic_load_n(&hnsw->vectors, __ATOMIC_ACQUIRE);
 
@@ -171,9 +166,7 @@ nanovec_status_t nanovec_hnsw_greedy_descend(
         return NANOVEC_ERR_NOT_FOUND;
     }
 
-    nanovec_hnsw_node_t *const *nodes = __atomic_load_n(&hnsw->nodes, __ATOMIC_ACQUIRE);
-    const nanovec_hnsw_node_t  *ep_node =
-        (nodes != NULL) ? __atomic_load_n(&nodes[curr], __ATOMIC_ACQUIRE) : NULL;
+    const nanovec_hnsw_node_t *ep_node = nanovec_hnsw_get_node(hnsw, curr);
     if (NANOVEC_UNLIKELY(ep_node == NULL)) {
         nanovec_hnsw_read_exit(hnsw, rtok);
         return NANOVEC_ERR_CORRUPT;
@@ -395,11 +388,8 @@ nanovec_status_t nanovec_hnsw_search_layer(
 
     uint64_t rtok       = nanovec_hnsw_read_enter(hnsw);
     uint32_t snapshot_n = __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
-    nanovec_hnsw_node_t *const *nodes = __atomic_load_n(&hnsw->nodes, __ATOMIC_ACQUIRE);
-    const nanovec_hnsw_node_t  *ep_node =
-        (nodes != NULL && entry_id < snapshot_n)
-            ? __atomic_load_n(&nodes[entry_id], __ATOMIC_ACQUIRE)
-            : NULL;
+    const nanovec_hnsw_node_t *ep_node =
+        (entry_id < snapshot_n) ? nanovec_hnsw_get_node(hnsw, entry_id) : NULL;
 
     if (NANOVEC_UNLIKELY(ep_node == NULL || level > ep_node->level)) {
         nanovec_hnsw_read_exit(hnsw, rtok);
@@ -477,17 +467,18 @@ nanovec_status_t nanovec_hnsw_search_layer(
         }
 
         uint32_t curr_id = (uint32_t)curr.vid;
-        nodes = __atomic_load_n(&hnsw->nodes, __ATOMIC_ACQUIRE);
         const nanovec_hnsw_node_t *node =
-            (nodes != NULL && curr_id < snapshot_n)
-                ? __atomic_load_n(&nodes[curr_id], __ATOMIC_ACQUIRE)
-                : NULL;
+            (curr_id < snapshot_n) ? nanovec_hnsw_get_node(hnsw, curr_id) : NULL;
         if (NANOVEC_UNLIKELY(node == NULL || level > node->level)) {
             continue;
         }
         hops++;
 
-        uint16_t       deg  = nanovec_hnsw_read_neighbors_seq(node, level, nbr_buf, 256U);
+        uint16_t max_d = nanovec_hnsw_max_degree(hnsw, level);
+        if (max_d > 256U) {
+            max_d = 256U;
+        }
+        uint16_t       deg  = nanovec_hnsw_read_neighbors_seq(node, level, nbr_buf, max_d);
         const uint8_t *vecs = __atomic_load_n(&hnsw->vectors, __ATOMIC_ACQUIRE);
 
         for (uint16_t i = 0U; i < deg; ++i) {
@@ -637,16 +628,11 @@ nanovec_status_t nanovec_hnsw_search(
     );
 
     if (st == NANOVEC_SUCCESS) {
-        ncnt = __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
-        nanovec_hnsw_node_t *const *nodes = __atomic_load_n(&hnsw->nodes, __ATOMIC_ACQUIRE);
         size_t out_n = (cand_n < max_out) ? cand_n : max_out;
         size_t written = 0U;
         for (size_t i = 0U; i < out_n; ++i) {
             uint32_t nid = cands[i].node_id;
-            if (NANOVEC_UNLIKELY(nodes == NULL || nid >= ncnt)) {
-                continue;
-            }
-            const nanovec_hnsw_node_t *nd = __atomic_load_n(&nodes[nid], __ATOMIC_ACQUIRE);
+            const nanovec_hnsw_node_t *nd = nanovec_hnsw_get_node(hnsw, nid);
             if (NANOVEC_UNLIKELY(nd == NULL)) {
                 continue;
             }

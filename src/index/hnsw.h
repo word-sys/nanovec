@@ -5,6 +5,7 @@
 #define NANOVEC_INDEX_HNSW_H
 
 #include "core/types.h"
+#include "storage/mmap.h"
 
 #include <pthread.h>
 
@@ -113,6 +114,10 @@ typedef struct nanovec_hnsw {
     size_t                     id_map_tombstones;
 
     void                   *flat_graph_buf;
+    size_t                  flat_graph_size;
+    const uint64_t         *flat_node_offsets;
+    nanovec_mmap_t          mmap_handle;
+    bool                    owns_mmap;
     pthread_mutex_t         global_lock;
     uint64_t                gc_epoch;
     uint32_t                epoch_readers[2];
@@ -496,5 +501,74 @@ nanovec_status_t nanovec_hnsw_deserialize(
 
 nanovec_status_t nanovec_hnsw_save_nvec(const nanovec_hnsw_t *hnsw, const char *path);
 nanovec_status_t nanovec_hnsw_load_nvec(const char *path, nanovec_hnsw_t *out_hnsw);
+
+/* Phase 66: Zero-Copy Deserialization via Pointer Overlay */
+static inline bool nanovec_hnsw_is_overlaid(const nanovec_hnsw_t *hnsw) {
+    return hnsw != NULL && hnsw->initialized && !hnsw->owns_mem &&
+           hnsw->flat_graph_buf != NULL;
+}
+
+static inline const nanovec_hnsw_node_t *nanovec_hnsw_get_node(
+    const nanovec_hnsw_t *hnsw,
+    uint32_t              node_id
+) {
+    if (NANOVEC_UNLIKELY(hnsw == NULL)) {
+        return NULL;
+    }
+    uint32_t ncnt = __atomic_load_n(&hnsw->node_count, __ATOMIC_ACQUIRE);
+    if (NANOVEC_UNLIKELY(node_id >= ncnt)) {
+        return NULL;
+    }
+    nanovec_hnsw_node_t *const *nodes = __atomic_load_n(&hnsw->nodes, __ATOMIC_ACQUIRE);
+    if (NANOVEC_LIKELY(nodes != NULL)) {
+        return __atomic_load_n(&nodes[node_id], __ATOMIC_ACQUIRE);
+    }
+    if (hnsw->flat_graph_buf != NULL && hnsw->flat_node_offsets != NULL) {
+        uint64_t off = nanovec_le64toh(hnsw->flat_node_offsets[node_id]);
+        if (NANOVEC_UNLIKELY(
+                off < NANOVEC_HNSW_SER_HDR_SIZE ||
+                (off & (NANOVEC_CACHE_LINE - 1U)) != 0ULL ||
+                off > (uint64_t)hnsw->flat_graph_size ||
+                sizeof(nanovec_hnsw_node_t) > hnsw->flat_graph_size - (size_t)off
+            )) {
+            return NULL;
+        }
+        const nanovec_hnsw_node_t *nd = (const nanovec_hnsw_node_t *)(const void *)(
+            (const uint8_t *)hnsw->flat_graph_buf + (size_t)off
+        );
+        if (NANOVEC_UNLIKELY(nd->level >= NANOVEC_HNSW_MAX_LEVELS)) {
+            return NULL;
+        }
+        size_t need = sizeof(nanovec_hnsw_node_t) +
+                      ((size_t)hnsw->m_max0 + (size_t)nd->level * (size_t)hnsw->m) *
+                      sizeof(uint32_t);
+        if (NANOVEC_UNLIKELY(need > hnsw->flat_graph_size - (size_t)off)) {
+            return NULL;
+        }
+        return nd;
+    }
+    return NULL;
+}
+
+nanovec_status_t nanovec_hnsw_overlay(
+    const void     *buf,
+    size_t          buf_size,
+    const void     *external_vectors,
+    size_t          external_vectors_bytes,
+    bool            verify_payload_crc,
+    nanovec_hnsw_t *out_hnsw
+);
+
+nanovec_status_t nanovec_hnsw_attach_mmap(
+    const nanovec_mmap_t *map,
+    bool                  verify_payload_crc,
+    nanovec_hnsw_t       *out_hnsw
+);
+
+nanovec_status_t nanovec_hnsw_open_mmap(
+    const char     *path,
+    bool            verify_payload_crc,
+    nanovec_hnsw_t *out_hnsw
+);
 
 #endif /* NANOVEC_INDEX_HNSW_H */
